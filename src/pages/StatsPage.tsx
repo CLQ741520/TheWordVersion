@@ -1,21 +1,42 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
-import { Loader2, RefreshCw } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  CircleCheck,
+  Download,
+  Flame,
+  Layers,
+  Loader2,
+  RefreshCw,
+  Volume2,
+} from "lucide-react";
 import { toast } from "sonner";
 
-import { ActivityHeatmap } from "@/components/ActivityHeatmap";
-import { MonthHeatmap } from "@/components/MonthHeatmap";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Progress } from "@/components/ui/progress";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
 import { fetchActivity, fetchServerDate, fetchStats } from "@/services/studyService";
 import type { ActivityResponse, StatsResponse } from "@/types/study";
-import { cn } from "@/lib/utils";
+import { exportStatsReportToXlsx } from "@/utils/exportXlsx";
+import { canSpeak, speakWord, type Accent } from "@/utils/speech";
 
-const actionLabels: Record<string, string> = {
+interface HeatCell {
+  day: number;
+  key: string;
+  count: number;
+}
+
+interface GoalLock {
+  date: string;
+  goal: number;
+}
+
+const GOAL_PRESETS = [20, 30, 50, 100];
+const DOW_LABELS = ["一", "二", "三", "四", "五", "六", "日"];
+const TREND_DAYS = 14;
+const DONUT_R = 46;
+const DONUT_CIRCUMFERENCE = 2 * Math.PI * DONUT_R;
+
+const ACTION_LABELS: Record<string, string> = {
   add: "收录",
   review_known: "复习 · 认识",
   review_fuzzy: "复习 · 模糊",
@@ -24,36 +45,72 @@ const actionLabels: Record<string, string> = {
   quiz_wrong: "测验 · 答错",
 };
 
-const actionStyles: Record<string, string> = {
-  add: "bg-secondary text-secondary-foreground",
-  review_known: "bg-emerald-100 text-emerald-700",
-  review_fuzzy: "bg-amber-100 text-amber-700",
-  review_forgot: "bg-red-100 text-red-700",
-  quiz_correct: "bg-emerald-100 text-emerald-700",
-  quiz_wrong: "bg-red-100 text-red-700",
+const ACTION_DOTS: Record<string, string> = {
+  review_known: "green",
+  quiz_correct: "green",
+  review_fuzzy: "amber",
+  review_forgot: "rose",
+  quiz_wrong: "rose",
 };
 
-function percent(value: number): string {
-  return `${Math.round(value * 100)}%`;
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
 }
 
-const GOAL_PRESETS = [10, 20, 30, 50];
+function localDateKey(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function heatLevel(count: number): number {
+  if (count <= 0) return 0;
+  if (count <= 7) return 1;
+  if (count <= 15) return 2;
+  if (count <= 24) return 3;
+  return 4;
+}
+
+/** 生成某月日历格（周一开头），无数据日期 count 为 0 */
+function monthCells(year: number, month: number, counts: Map<string, number>): (HeatCell | null)[] {
+  const first = new Date(year, month - 1, 1);
+  const dayCount = new Date(year, month, 0).getDate();
+  const lead = (first.getDay() + 6) % 7;
+  const cells: (HeatCell | null)[] = Array.from({ length: lead }, () => null);
+  for (let day = 1; day <= dayCount; day += 1) {
+    const key = `${year}-${pad2(month)}-${pad2(day)}`;
+    cells.push({ day, key, count: counts.get(key) ?? 0 });
+  }
+  return cells;
+}
+
+function formatActivityTime(value: string): string {
+  if (!value) return "";
+  const [datePart, timePart = ""] = value.split(" ");
+  return timePart ? `${datePart} ${timePart.slice(0, 5)}` : datePart;
+}
 
 export default function StatsPage() {
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+
   const [dailyGoal, setDailyGoal] = useLocalStorage<number>("theword:daily-goal", 20);
   // 记录每日目标最近一次修改的北京时间日期，用于「每天只能改一次」的锁定
-  const [goalLastChange, setGoalLastChange] = useLocalStorage<{
-    date: string;
-    goal: number;
-  } | null>("theword:goal-last-change", null);
+  const [goalLastChange, setGoalLastChange] = useLocalStorage<GoalLock | null>(
+    "theword:goal-last-change",
+    null
+  );
   const [networkDate, setNetworkDate] = useState("");
-  const [customGoal, setCustomGoal] = useState(() => String(dailyGoal));
   const [goalSaving, setGoalSaving] = useState(false);
-  const [selectedYear, setSelectedYear] = useState(() => String(new Date().getFullYear()));
-  const [selectedMonth, setSelectedMonth] = useState("");
+
+  const [heatMode, setHeatMode] = useState<"month" | "year">("month");
+  const [heatCursor, setHeatCursor] = useState(() => {
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() + 1 };
+  });
+
+  const [accent] = useLocalStorage<Accent>("asywl:accent", "US");
+  const speakable = useMemo(() => canSpeak(), []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -93,19 +150,19 @@ export default function StatsPage() {
     };
   }, []);
 
+  const goal = Math.max(1, Number(dailyGoal) || 20);
   const goalLocked = networkDate !== "" && goalLastChange?.date === networkDate;
 
   /** 修改每日目标：必须联网取到北京时间，且同一北京时间日期内只能改一次 */
   const applyGoal = async (value: number) => {
     if (goalSaving) return;
-    const goal = Math.round(Number(value));
-    if (!Number.isFinite(goal) || goal < 1 || goal > 999) {
+    const nextGoal = Math.round(Number(value));
+    if (!Number.isFinite(nextGoal) || nextGoal < 1 || nextGoal > 999) {
       toast.error("请输入 1–999 之间的目标词数");
       return;
     }
-    // 目标没变化不算一次修改，不消耗当天的修改机会
-    if (goal === Math.max(1, Number(dailyGoal) || 1)) {
-      toast.info(`当前目标已经是 ${goal} 词`);
+    if (nextGoal === goal) {
+      toast.info(`当前目标已经是 ${nextGoal} 词`);
       return;
     }
     setGoalSaving(true);
@@ -121,314 +178,689 @@ export default function StatsPage() {
         toast.error(`今天已经修改过目标（${goalLastChange.goal} 词），明天再调整吧`);
         return;
       }
-      setDailyGoal(goal);
-      setGoalLastChange({ date: today, goal });
+      setDailyGoal(nextGoal);
+      setGoalLastChange({ date: today, goal: nextGoal });
       setNetworkDate(today);
-      setCustomGoal(String(goal));
-      toast.success(`每日目标已设为 ${goal} 词`);
+      toast.success(`每日目标已设为 ${nextGoal} 词`);
     } finally {
       setGoalSaving(false);
     }
   };
 
-  const years = useMemo(() => {
-    const set = new Set((activity?.days ?? []).map((day) => day.date.slice(0, 4)));
-    return [...set].sort().reverse().slice(0, 2);
+  const todayKey = useMemo(() => localDateKey(new Date()), []);
+
+  const countsMap = useMemo(
+    () => new Map((activity?.days ?? []).map((day) => [day.date, day.count])),
+    [activity]
+  );
+
+  // 可翻阅范围：最多两年（activity 覆盖 730 天）到今天所在月份
+  const heatRange = useMemo(() => {
+    const now = new Date();
+    const max = { year: now.getFullYear(), month: now.getMonth() + 1 };
+    const firstKey = activity?.days[0]?.date;
+    if (!firstKey) return { min: { year: max.year - 1, month: 1 }, max };
+    const [year, month] = firstKey.split("-").map(Number);
+    return { min: { year, month }, max };
   }, [activity]);
 
-  useEffect(() => {
-    if (years.length > 0 && !years.includes(selectedYear)) {
-      setSelectedYear(years[0]);
-      setSelectedMonth("");
+  const monthIndex = (value: { year: number; month: number }) => value.year * 12 + value.month;
+  const canPrev = monthIndex(heatCursor) > monthIndex(heatRange.min);
+  const canNext = monthIndex(heatCursor) < monthIndex(heatRange.max);
+
+  const shiftMonth = (delta: number) => {
+    setHeatCursor(({ year, month }) => {
+      const total = year * 12 + (month - 1) + delta;
+      return { year: Math.floor(total / 12), month: (total % 12) + 1 };
+    });
+  };
+
+  const viewCells = useMemo(() => {
+    if (!activity) return [] as HeatCell[];
+    if (heatMode === "month") {
+      return monthCells(heatCursor.year, heatCursor.month, countsMap).filter(
+        (cell): cell is HeatCell => cell !== null
+      );
     }
-  }, [years, selectedYear]);
+    return Array.from({ length: 12 }, (_, index) =>
+      monthCells(heatCursor.year, index + 1, countsMap).filter(
+        (cell): cell is HeatCell => cell !== null
+      )
+    ).flat();
+  }, [activity, countsMap, heatMode, heatCursor]);
 
-  const yearDays = useMemo(
-    () => (activity?.days ?? []).filter((day) => day.date.startsWith(`${selectedYear}-`)),
-    [activity, selectedYear]
+  const viewTotal = viewCells.reduce((sum, cell) => sum + cell.count, 0);
+  const viewActive = viewCells.filter((cell) => cell.count > 0).length;
+
+  const trendData = useMemo(
+    () =>
+      (activity?.days ?? []).slice(-TREND_DAYS).map((day) => ({
+        date: day.date,
+        review: day.count,
+        added: day.added ?? 0,
+      })),
+    [activity]
   );
 
-  const monthDays = useMemo(
-    () => yearDays.filter((day) => day.date.startsWith(`${selectedYear}-${selectedMonth}`)),
-    [yearDays, selectedYear, selectedMonth]
-  );
+  const sparkDays = (activity?.days ?? []).slice(-7);
+  const sparkMax = Math.max(1, ...sparkDays.map((day) => day.added ?? 0));
+  const streakDays = (activity?.days ?? []).slice(-10);
 
-  const viewDays = selectedMonth ? monthDays : yearDays;
-  const viewTotal = viewDays.reduce((sum, day) => sum + day.count, 0);
-  const viewActiveDays = viewDays.filter((day) => day.count > 0).length;
-  const viewMaxCount = Math.max(...viewDays.map((day) => day.count), 1);
+  const goalProgress = stats
+    ? Math.min(100, Math.round((stats.todayStudied / goal) * 100))
+    : 0;
+  const masteryPercent = stats ? Math.round(stats.masteryRate * 100) : 0;
+  const masteredLength = stats ? (stats.masteryRate * DONUT_CIRCUMFERENCE) : 0;
+  const learningLength = stats
+    ? (stats.wordbookTotal > 0
+        ? (stats.learningCount / stats.wordbookTotal) * DONUT_CIRCUMFERENCE
+        : 0)
+    : 0;
+
+  const handleExport = useCallback(async () => {
+    if (!stats || !activity || exporting) return;
+    setExporting(true);
+    try {
+      await exportStatsReportToXlsx(stats, activity, goal);
+      toast.success("学习报告已导出");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导出学习报告失败");
+    } finally {
+      setExporting(false);
+    }
+  }, [stats, activity, goal, exporting]);
+
+  const header = (
+    <div className="page-head">
+      <div className="page-head-text">
+        <div className="eyebrow">
+          <span className="eyebrow-dot" />
+          学习概览
+        </div>
+        <h1>学习统计</h1>
+        <p>查看词汇增长、学习日历与掌握程度，了解最近的学习节奏。</p>
+      </div>
+      <div className="page-actions">
+        <button
+          type="button"
+          className="btn ghost"
+          disabled={!stats || !activity || exporting}
+          onClick={() => void handleExport()}
+        >
+          {exporting ? (
+            <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+          ) : (
+            <Download className="icon" strokeWidth={1.8} />
+          )}
+          导出报告
+        </button>
+        <button type="button" className="btn ghost" disabled={loading} onClick={() => void load()}>
+          <RefreshCw className="icon" strokeWidth={1.8} />
+          刷新
+        </button>
+      </div>
+    </div>
+  );
 
   if (loading) {
     return (
-      <div className="flex min-h-[60vh] items-center justify-center text-sm text-muted-foreground">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-        正在统计学习数据…
-      </div>
+      <section className="view active">
+        {header}
+        <div className="panel" style={{ padding: "56px 20px", textAlign: "center" }}>
+          <Loader2
+            className="icon animate-spin"
+            strokeWidth={1.8}
+            style={{ margin: "0 auto 10px", width: 22, height: 22 }}
+          />
+          <p className="muted-text">正在统计学习数据…</p>
+        </div>
+      </section>
     );
   }
 
   if (!stats) {
     return (
-      <div className="mx-auto max-w-2xl px-4 py-12 text-center">
-        <p className="text-sm text-muted-foreground">统计数据加载失败</p>
-        <Button className="mt-4" variant="outline" onClick={() => void load()}>
-          重试
-        </Button>
-      </div>
+      <section className="view active">
+        {header}
+        <div className="panel" style={{ padding: "48px 20px", textAlign: "center" }}>
+          <p className="muted-text">统计数据加载失败，请检查网络后重试。</p>
+          <button
+            type="button"
+            className="btn primary"
+            style={{ margin: "14px auto 0" }}
+            onClick={() => void load()}
+          >
+            重试
+          </button>
+        </div>
+      </section>
     );
   }
 
-  const safeGoal = Math.max(1, Number(dailyGoal) || 1);
-  const goalProgress = Math.min(100, Math.round((stats.todayStudied / safeGoal) * 100));
-
-  const cards = [
-    { label: "生词本总数", value: stats.wordbookTotal, hint: "已收录单词" },
-    { label: "已掌握", value: stats.masteredCount, hint: `掌握率 ${percent(stats.masteryRate)}` },
-    { label: "待复习", value: stats.dueCount, hint: "已到复习时间" },
-    { label: "今日学习", value: stats.todayStudied, hint: `今日新收录 ${stats.todayAdded}` },
-    { label: "连续学习", value: `${stats.streakDays} 天`, hint: "按学习记录计算" },
-    { label: "答题正确率", value: percent(stats.accuracy), hint: `累计练习 ${stats.practiceTotal} 次` },
-  ];
-
   return (
-    <div className="mx-auto max-w-6xl px-4 py-8">
-      <header className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">学习统计</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            收录 {stats.totalAdded} 次 · 累计练习 {stats.practiceTotal} 次
-          </p>
+    <section className="view active">
+      {header}
+
+      <div className="kpi-row">
+        <div className="kpi-card highlight">
+          <div className="kpi-top">
+            <span>总词汇量</span>
+            <Layers className="icon" strokeWidth={1.8} />
+          </div>
+          <strong>{stats.wordbookTotal}</strong>
+          <div className="kpi-foot">
+            <span className="trend up">+{stats.todayAdded}</span>
+            今日新收录
+          </div>
+          <div className="kpi-spark">
+            {sparkDays.map((day) => (
+              <span
+                key={day.date}
+                style={
+                  {
+                    "--h": `${Math.round(((day.added ?? 0) / sparkMax) * 100)}%`,
+                  } as CSSProperties
+                }
+                title={`${day.date} · 新增收录 ${day.added ?? 0} 个`}
+              />
+            ))}
+          </div>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          className="self-start sm:self-auto"
-          onClick={() => void load()}
-        >
-          <RefreshCw className="mr-2 h-4 w-4" />
-          刷新
-        </Button>
-      </header>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {cards.map((card) => (
-          <Card key={card.label}>
-            <CardContent className="p-4">
-              <p className="text-xs text-muted-foreground">{card.label}</p>
-              <p className="mt-1 text-2xl font-semibold tracking-tight">{card.value}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{card.hint}</p>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+        <div className="kpi-card">
+          <div className="kpi-top">
+            <span>已掌握</span>
+            <CircleCheck className="icon" strokeWidth={1.8} />
+          </div>
+          <strong>{stats.masteredCount}</strong>
+          <div className="kpi-foot">
+            <span className="trend up">{masteryPercent}%</span>
+            掌握率
+          </div>
+          <div className="kpi-bar">
+            <span style={{ width: `${masteryPercent}%` }} />
+          </div>
+        </div>
 
-      <div className="mt-6 grid gap-4 lg:grid-cols-[2fr_1fr]">
-        <Card>
-          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
-            <CardTitle className="text-base">学习热力图</CardTitle>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={selectedYear}
-                onChange={(event) => {
-                  setSelectedYear(event.target.value);
-                  setSelectedMonth("");
-                }}
-                className="h-9 rounded-md border border-input bg-background px-2 text-[14px]"
-                aria-label="选择年份"
-              >
-                {years.map((year) => (
-                  <option key={year} value={year}>
-                    {year} 年
-                  </option>
-                ))}
-              </select>
-              <select
-                value={selectedMonth}
-                onChange={(event) => setSelectedMonth(event.target.value)}
-                className="h-9 rounded-md border border-input bg-background px-2 text-[14px]"
-                aria-label="选择月份"
-              >
-                <option value="">全年</option>
-                {Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(2, "0")).map(
-                  (month) => (
-                    <option key={month} value={month}>
-                      {Number(month)} 月
-                    </option>
-                  )
-                )}
-              </select>
-            </div>
-          </CardHeader>
-          <CardContent>
-            {viewDays.length > 0 ? (
-              <>
-                {selectedMonth ? (
-                  <ActivityHeatmap days={monthDays} maxCount={viewMaxCount} fill cellSize={52} />
-                ) : (
-                  <MonthHeatmap year={selectedYear} days={yearDays} />
-                )}
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                  <span>
-                    {selectedMonth ? `${Number(selectedMonth)} 月` : `${selectedYear} 年`}累计学习{" "}
-                    {viewTotal} 词次 · 活跃 {viewActiveDays} 天
-                  </span>
-                  <span className="flex items-center gap-1">
-                    少
-                    <span className="inline-block h-3 w-3 rounded-sm bg-secondary" />
-                    <span className="inline-block h-3 w-3 rounded-sm bg-emerald-200" />
-                    <span className="inline-block h-3 w-3 rounded-sm bg-emerald-400" />
-                    <span className="inline-block h-3 w-3 rounded-sm bg-emerald-600" />
-                    <span className="inline-block h-3 w-3 rounded-sm bg-emerald-800" />
-                    多
-                  </span>
-                </div>
-              </>
-            ) : (
-              <p className="py-8 text-center text-sm text-muted-foreground">还没有学习记录</p>
-            )}
-          </CardContent>
-        </Card>
+        <div className="kpi-card">
+          <div className="kpi-top">
+            <span>连续学习</span>
+            <Flame className="icon" strokeWidth={1.8} />
+          </div>
+          <strong>
+            {stats.streakDays} <small>天</small>
+          </strong>
+          <div className="kpi-foot">
+            <span className="trend warn">近两年最佳 {activity?.longestStreak ?? 0} 天</span>
+          </div>
+          <div className="streak-dots">
+            {streakDays.map((day) => (
+              <i
+                key={day.date}
+                className={day.count > 0 ? "on" : ""}
+                title={`${day.date} · ${day.count > 0 ? "有学习" : "无学习"}`}
+              />
+            ))}
+          </div>
+        </div>
 
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base">每日学习目标</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="flex items-end justify-between gap-2">
-              <div>
-                <p className="text-3xl font-semibold tracking-tight">
-                  {stats.todayStudied}
-                  <span className="text-base font-normal text-muted-foreground"> / {safeGoal}</span>
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">今日已练习（不含新收录）</p>
-              </div>
-              <Badge variant={goalProgress >= 100 ? "success" : "secondary"}>
-                {goalProgress}%
-              </Badge>
-            </div>
-            <Progress value={goalProgress} className="mt-4" />
-            <div className="mt-3 flex flex-wrap gap-1.5">
+        <div className="kpi-card">
+          <div className="kpi-top">
+            <span>今日学习</span>
+            <Flame className="icon" strokeWidth={1.8} />
+          </div>
+          <strong>
+            {stats.todayStudied} <small>个单词</small>
+          </strong>
+          <div className="kpi-goal">
+            <span>
+              今日目标 <strong>{goal}</strong> 个单词
+            </span>
+            <strong>{goalProgress}%</strong>
+          </div>
+          <div className="progress-track sm">
+            <div className="progress-fill" style={{ width: `${goalProgress}%` }} />
+          </div>
+          <div className="goal-seg-wrap">
+            <span className="muted-text">设定目标</span>
+            <div className="segmented sm">
               {GOAL_PRESETS.map((preset) => (
-                <Button
+                <button
                   key={preset}
-                  size="sm"
-                  className="px-2 sm:px-4"
-                  variant={safeGoal === preset ? "default" : "outline"}
+                  type="button"
+                  className={goal === preset ? "active" : ""}
                   disabled={goalLocked || goalSaving}
                   onClick={() => void applyGoal(preset)}
                 >
-                  {preset} 词
-                </Button>
+                  {preset}
+                </button>
               ))}
             </div>
-            <div className="mt-2 flex items-center gap-2">
-              <Input
-                type="number"
-                min={1}
-                max={999}
-                inputMode="numeric"
-                value={customGoal}
-                onChange={(event) => setCustomGoal(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") void applyGoal(Number(customGoal));
-                }}
-                placeholder="自定义词数"
-                aria-label="自定义每日目标词数"
-                disabled={goalLocked || goalSaving}
-                className="h-9 w-28 text-[14px]"
-              />
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={goalLocked || goalSaving || !customGoal.trim()}
-                onClick={() => void applyGoal(Number(customGoal))}
-              >
-                设置目标
-              </Button>
-            </div>
-            <p className="mt-2 text-xs text-muted-foreground">
-              {goalLocked
-                ? "今日已修改过目标，明天可再次调整。"
-                : "每天只能修改一次，按联网北京时间计算。"}
-            </p>
-          </CardContent>
-        </Card>
+          </div>
+          <p className={`goal-lock-hint${goalLocked ? " locked" : ""}`}>
+            {goalLocked
+              ? "今日目标已设定，明天可重新调整。"
+              : "今日还可调整一次，设定后当天不可再改。"}
+          </p>
+        </div>
       </div>
 
-      <Card className="mt-6">
-        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
-          <CardTitle className="text-base">高频错词 Top 10</CardTitle>
-          {stats.topWrongWords.length > 0 && (
-            <Button asChild variant="outline" size="sm">
-              <Link to="/review?mode=wrong">专项复习</Link>
-            </Button>
-          )}
-        </CardHeader>
-        <CardContent>
-          {stats.topWrongWords.length === 0 ? (
-            <p className="py-12 text-center text-sm text-muted-foreground">
-              暂无错词记录，继续保持。
-            </p>
-          ) : (
-            <div className="space-y-2">
-              {stats.topWrongWords.map((item, itemIndex) => (
-                <div
-                  key={item.word}
-                  className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-secondary text-xs">
-                      {itemIndex + 1}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium">{item.word}</p>
-                      <p className="truncate text-xs text-muted-foreground">
-                        {item.translation || "-"}
-                      </p>
-                    </div>
-                  </div>
-                  <Badge variant="destructive" className="shrink-0">
-                    错 {item.wrong_count} 次
-                  </Badge>
-                </div>
-              ))}
+      <div className="stats-grid">
+        <div className="panel heatmap-panel">
+          <div className="panel-head">
+            <div>
+              <h3>学习日历</h3>
+              <p>
+                {heatMode === "month"
+                  ? `${heatCursor.year} 年 ${heatCursor.month} 月 · 每日复习/测验单词数`
+                  : `${heatCursor.year} 年 · 全年复习概览，点击月份查看详情`}
+              </p>
             </div>
-          )}
-        </CardContent>
-      </Card>
+            <div className="heat-controls">
+              <div className="segmented sm">
+                <button
+                  type="button"
+                  className={heatMode === "month" ? "active" : ""}
+                  onClick={() => setHeatMode("month")}
+                >
+                  月
+                </button>
+                <button
+                  type="button"
+                  className={heatMode === "year" ? "active" : ""}
+                  onClick={() => setHeatMode("year")}
+                >
+                  年
+                </button>
+              </div>
+              <div className="cal-nav">
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  title="上一页"
+                  disabled={!canPrev}
+                  onClick={() => (heatMode === "month" ? shiftMonth(-1) : shiftMonth(-12))}
+                >
+                  <ChevronLeft className="icon" strokeWidth={1.8} />
+                </button>
+                <strong>
+                  {heatMode === "month"
+                    ? `${heatCursor.year} 年 ${heatCursor.month} 月`
+                    : `${heatCursor.year} 年`}
+                </strong>
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  title="下一页"
+                  disabled={!canNext}
+                  onClick={() => (heatMode === "month" ? shiftMonth(1) : shiftMonth(12))}
+                >
+                  <ChevronRight className="icon" strokeWidth={1.8} />
+                </button>
+              </div>
+            </div>
+          </div>
 
-      <Card className="mt-4">
-        <CardHeader className="pb-2">
-          <CardTitle className="text-base">最近学习记录</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {stats.recentRecords.length === 0 ? (
-            <p className="py-8 text-center text-sm text-muted-foreground">暂无学习记录</p>
-          ) : (
-            <div className="divide-y">
-              {stats.recentRecords.map((record, recordIndex) => (
-                <div
-                  key={`${record.word}-${record.created_at}-${recordIndex}`}
-                  className="flex items-center justify-between gap-3 py-2 text-sm"
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <span
-                      className={cn(
-                        "shrink-0 rounded px-2 py-0.5 text-xs",
-                        actionStyles[record.action] || "bg-secondary text-secondary-foreground"
-                      )}
-                    >
-                      {actionLabels[record.action] || record.action}
-                    </span>
-                    <span className="truncate font-medium">{record.word}</span>
+          <div className="heatmap-calendar">
+            {heatMode === "month" ? (
+              <div className="cal-grid">
+                {DOW_LABELS.map((label) => (
+                  <div key={label} className="cal-dow">
+                    周{label}
                   </div>
-                  <span className="shrink-0 text-xs text-muted-foreground">{record.created_at}</span>
-                </div>
-              ))}
+                ))}
+                {monthCells(heatCursor.year, heatCursor.month, countsMap).map((cell, index) =>
+                  cell ? (
+                    <div
+                      key={cell.key}
+                      className={`cal-cell l${heatLevel(cell.count)}${
+                        cell.key === todayKey ? " today" : ""
+                      }`}
+                      title={`${cell.key} · 复习 ${cell.count} 个单词`}
+                    >
+                      <span className="d">{cell.day}</span>
+                      <span className="n">{cell.count ? `${cell.count} 词` : "—"}</span>
+                    </div>
+                  ) : (
+                    <div key={`empty-${index}`} className="cal-cell empty" />
+                  )
+                )}
+              </div>
+            ) : (
+              <div className="year-grid">
+                {Array.from({ length: 12 }, (_, index) => {
+                  const month = index + 1;
+                  const cells = monthCells(heatCursor.year, month, countsMap);
+                  const monthTotal = cells.reduce((sum, cell) => sum + (cell?.count ?? 0), 0);
+                  const openMonth = () => {
+                    setHeatCursor({ year: heatCursor.year, month });
+                    setHeatMode("month");
+                  };
+                  return (
+                    <div
+                      key={month}
+                      className="mini-month"
+                      role="button"
+                      tabIndex={0}
+                      title={`点击查看 ${heatCursor.year} 年 ${month} 月`}
+                      onClick={openMonth}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          openMonth();
+                        }
+                      }}
+                    >
+                      <div className="mini-month-head">
+                        <span>{month} 月</span>
+                        <span>{monthTotal} 词</span>
+                      </div>
+                      <div className="mini-grid">
+                        {cells.map((cell, cellIndex) =>
+                          cell ? (
+                            <span
+                              key={cell.key}
+                              className={`mini-cell l${heatLevel(cell.count)}`}
+                              title={`${cell.key} · ${cell.count} 个单词`}
+                            />
+                          ) : (
+                            <span key={`empty-${cellIndex}`} className="mini-cell empty" />
+                          )
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="heat-summary">
+            <span>
+              <strong>{viewActive}</strong>天有复习记录
+            </span>
+            <span>
+              <strong>{viewTotal.toLocaleString("en-US")}</strong>个单词
+            </span>
+            <span>
+              <strong>{stats.streakDays}</strong>天当前连续
+            </span>
+            <div className="heat-legend">
+              <span>少</span>
+              <i className="l0" />
+              <i className="l1" />
+              <i className="l2" />
+              <i className="l3" />
+              <i className="l4" />
+              <span>多</span>
             </div>
-          )}
-        </CardContent>
-      </Card>
-    </div>
+          </div>
+        </div>
+
+        <div className="panel mastery-panel">
+          <div className="panel-head">
+            <div>
+              <h3>掌握程度</h3>
+              <p>按学习状态分布</p>
+            </div>
+          </div>
+          <div className="donut-wrap">
+            <div className="donut">
+              <svg viewBox="0 0 120 120">
+                <circle className="donut-bg" cx="60" cy="60" r={DONUT_R} />
+                {masteredLength > 0 && (
+                  <circle
+                    className="donut-seg seg-mastered"
+                    cx="60"
+                    cy="60"
+                    r={DONUT_R}
+                    strokeDasharray={`${masteredLength} ${DONUT_CIRCUMFERENCE - masteredLength}`}
+                  />
+                )}
+                {learningLength > 0 && (
+                  <circle
+                    className="donut-seg seg-learning"
+                    cx="60"
+                    cy="60"
+                    r={DONUT_R}
+                    strokeDasharray={`${learningLength} ${DONUT_CIRCUMFERENCE - learningLength}`}
+                    strokeDashoffset={-masteredLength}
+                  />
+                )}
+              </svg>
+              <div className="donut-center">
+                <strong>{masteryPercent}%</strong>
+                <span>已掌握</span>
+              </div>
+            </div>
+            <div className="donut-legend">
+              <div>
+                <i className="seg-mastered" />
+                <span>已掌握</span>
+                <strong>{stats.masteredCount}</strong>
+              </div>
+              <div>
+                <i className="seg-learning" />
+                <span>学习中</span>
+                <strong>{stats.learningCount}</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="panel trend-panel">
+          <div className="panel-head">
+            <div>
+              <h3>每日学习量</h3>
+              <p>最近 {TREND_DAYS} 天 · 复习与新增收录</p>
+            </div>
+            <div className="chart-legend">
+              <span className="lg blue">复习/测验</span>
+              <span className="lg cyan">新增收录</span>
+            </div>
+          </div>
+          <div className="chart-wrap">
+            <svg
+              id="trendChart"
+              viewBox="0 0 760 280"
+              preserveAspectRatio="xMidYMid meet"
+              role="img"
+              aria-label="每日学习量折线图"
+            >
+              {(() => {
+                const width = 760;
+                const height = 280;
+                const pad = { left: 48, right: 18, top: 22, bottom: 38 };
+                const innerW = width - pad.left - pad.right;
+                const innerH = height - pad.top - pad.bottom;
+                const rawMax = Math.max(
+                  10,
+                  ...trendData.map((item) => Math.max(item.review, item.added))
+                );
+                const yMax = Math.ceil(rawMax / 10) * 10;
+                const x = (index: number) =>
+                  pad.left + (index / Math.max(1, trendData.length - 1)) * innerW;
+                const y = (value: number) => pad.top + innerH - (value / yMax) * innerH;
+                const ticks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => Math.round(yMax * ratio));
+                const linePath = (key: "review" | "added") =>
+                  trendData
+                    .map(
+                      (item, index) =>
+                        `${index === 0 ? "M" : "L"}${x(index).toFixed(1)},${y(item[key]).toFixed(1)}`
+                    )
+                    .join(" ");
+                const areaPath = (key: "review" | "added") =>
+                  `${linePath(key)} L${x(trendData.length - 1).toFixed(1)},${
+                    pad.top + innerH
+                  } L${x(0).toFixed(1)},${pad.top + innerH} Z`;
+
+                return (
+                  <>
+                    <defs>
+                      <linearGradient id="trendReviewFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="var(--primary)" stopOpacity="0.24" />
+                        <stop offset="100%" stopColor="var(--primary)" stopOpacity="0" />
+                      </linearGradient>
+                      <linearGradient id="trendAddedFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="var(--primary-2)" stopOpacity="0.2" />
+                        <stop offset="100%" stopColor="var(--primary-2)" stopOpacity="0" />
+                      </linearGradient>
+                    </defs>
+                    <g className="chart-grid">
+                      {ticks.map((tick) => (
+                        <line
+                          key={tick}
+                          x1={pad.left}
+                          y1={y(tick)}
+                          x2={width - pad.right}
+                          y2={y(tick)}
+                        />
+                      ))}
+                    </g>
+                    <g className="chart-axis">
+                      {ticks.map((tick) => (
+                        <text
+                          key={tick}
+                          x={pad.left - 9}
+                          y={y(tick) + 3.5}
+                          textAnchor="end"
+                        >
+                          {tick}
+                        </text>
+                      ))}
+                      {trendData.map((item, index) => {
+                        if (index % 2 !== 0 && index !== trendData.length - 1) return null;
+                        const [, month, day] = item.date.split("-");
+                        return (
+                          <text
+                            key={item.date}
+                            x={x(index)}
+                            y={height - 14}
+                            textAnchor="middle"
+                          >
+                            {Number(month)}/{Number(day)}
+                          </text>
+                        );
+                      })}
+                      <text x={pad.left - 34} y={pad.top - 8} style={{ fontSize: 10 }}>
+                        单词数
+                      </text>
+                    </g>
+                    <path d={areaPath("review")} fill="url(#trendReviewFill)" />
+                    <path d={areaPath("added")} fill="url(#trendAddedFill)" />
+                    <path
+                      d={linePath("review")}
+                      fill="none"
+                      stroke="var(--primary)"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d={linePath("added")}
+                      fill="none"
+                      stroke="var(--primary-2)"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                    {trendData.map((item, index) => (
+                      <circle
+                        key={`review-${item.date}`}
+                        className="chart-point"
+                        cx={x(index)}
+                        cy={y(item.review)}
+                        r="3.1"
+                        fill="var(--primary)"
+                      >
+                        <title>{`${item.date} · 复习/测验 ${item.review} 个单词`}</title>
+                      </circle>
+                    ))}
+                    {trendData.map((item, index) => (
+                      <circle
+                        key={`added-${item.date}`}
+                        className="chart-point"
+                        cx={x(index)}
+                        cy={y(item.added)}
+                        r="3.1"
+                        fill="var(--primary-2)"
+                      >
+                        <title>{`${item.date} · 新增收录 ${item.added} 个单词`}</title>
+                      </circle>
+                    ))}
+                  </>
+                );
+              })()}
+            </svg>
+          </div>
+        </div>
+
+        <div className="panel wrong-panel">
+          <div className="panel-head">
+            <div>
+              <h3>易错词 Top 10</h3>
+              <p>错误次数最多的单词</p>
+            </div>
+            {stats.topWrongWords.length > 0 && (
+              <Link className="btn ghost" to="/review?mode=wrong">
+                专项复习
+              </Link>
+            )}
+          </div>
+          <div className="wrong-list scroll-y">
+            {stats.topWrongWords.length === 0 ? (
+              <div className="wrong-empty">还没有易错词</div>
+            ) : (
+              stats.topWrongWords.map((item, index) => (
+                <div key={item.word} className="wrong-item">
+                  <span className="wrong-rank">{index + 1}</span>
+                  <div className="wrong-main">
+                    <div className="wrong-word">{item.word}</div>
+                    <div className="wrong-meaning">{item.translation || "—"}</div>
+                  </div>
+                  {speakable && (
+                    <button
+                      type="button"
+                      className="wrong-play"
+                      title="朗读"
+                      onClick={() => speakWord(item.word, accent)}
+                    >
+                      <Volume2 className="icon" strokeWidth={1.8} />
+                    </button>
+                  )}
+                  <span className="wrong-count">错 {item.wrong_count} 次</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="panel activity-panel">
+          <div className="panel-head">
+            <div>
+              <h3>最近活动</h3>
+              <p>你的学习时间线</p>
+            </div>
+          </div>
+          <div className="activity-list">
+            {stats.recentRecords.length === 0 ? (
+              <div className="wrong-empty">暂无学习记录</div>
+            ) : (
+              stats.recentRecords.map((record, index) => (
+                <div key={`${record.created_at}-${index}`} className="activity-item">
+                  <span className={`activity-dot ${ACTION_DOTS[record.action] ?? ""}`} />
+                  <div className="activity-main">
+                    <p>
+                      {ACTION_LABELS[record.action] ?? record.action} <strong>{record.word}</strong>
+                    </p>
+                    <div className="activity-time">{formatActivityTime(record.created_at)}</div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    </section>
   );
 }

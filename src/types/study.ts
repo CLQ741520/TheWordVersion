@@ -88,6 +88,8 @@ export interface TopWrongWord {
 export interface ActivityDay {
   date: string;
   count: number;
+  /** 当天新增收录的单词数（旧接口可能不返回） */
+  added?: number;
 }
 
 export interface ActivityResponse {

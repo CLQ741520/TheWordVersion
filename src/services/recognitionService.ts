@@ -42,8 +42,11 @@ function parseDetailResponse(data: unknown): RecognitionDetail {
   return value as RecognitionDetail;
 }
 
+export type RecognitionRange = "today" | "week" | "month";
+
 export interface RecognitionQuery {
   q?: string;
+  range?: RecognitionRange;
   page?: number;
   pageSize?: number;
 }
@@ -55,6 +58,7 @@ export async function fetchRecognitionRecords(
     const response = await axios.get(`${API_BASE}/recognition`, {
       params: {
         q: query.q || undefined,
+        range: query.range || undefined,
         page: query.page ?? 1,
         pageSize: query.pageSize ?? 20,
       },
@@ -87,7 +91,7 @@ export async function fetchRecognitionWords(
 ): Promise<RecognitionWordItem[]> {
   try {
     const response = await axios.get(`${API_BASE}/recognition/words`, {
-      params: { q: query.q || undefined },
+      params: { q: query.q || undefined, range: query.range || undefined },
     });
     const value = response.data as Partial<RecognitionWordsResponse> | null;
     if (!value || !Array.isArray(value.items)) {

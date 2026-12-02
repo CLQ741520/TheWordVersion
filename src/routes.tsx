@@ -6,6 +6,8 @@ import WordbookPage from "./pages/WordbookPage";
 import ReviewPage from "./pages/ReviewPage";
 import QuizPage from "./pages/QuizPage";
 import StatsPage from "./pages/StatsPage";
+import ReadPage from "./pages/ReadPage";
+import SettingsPage from "./pages/SettingsPage";
 
 export interface RouteConfig {
   name: string;
@@ -42,6 +44,12 @@ export const routes: RouteConfig[] = [
     public: true,
   },
   {
+    name: "跟读",
+    path: "/read",
+    element: <ReadPage />,
+    public: true,
+  },
+  {
     name: "测验",
     path: "/quiz",
     element: <QuizPage />,
@@ -51,6 +59,12 @@ export const routes: RouteConfig[] = [
     name: "学习统计",
     path: "/stats",
     element: <StatsPage />,
+    public: true,
+  },
+  {
+    name: "设置",
+    path: "/settings",
+    element: <SettingsPage />,
     public: true,
   },
 ];

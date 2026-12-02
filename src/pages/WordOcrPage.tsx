@@ -1,39 +1,39 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useDropzone, type FileRejection } from "react-dropzone";
+import { useNavigate } from "react-router-dom";
 import {
-  BookPlus,
+  BookOpen,
+  Check,
   FileDown,
-  FileImage,
   FileText,
+  History,
+  Image as ImageIcon,
+  Keyboard,
   Loader2,
+  Plus,
   ScanLine,
-  Trash2,
-  Upload,
+  Sparkles,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { ExportDialog } from "@/components/common/ExportDialog";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-
-import { fileToBase64, isImageFile, validateUploadFile } from "@/utils/fileToBase64";
+  fetchRecognitionDetail,
+  fetchRecognitionRecords,
+} from "@/services/recognitionService";
+import { fetchStats, saveRecognitionRecord } from "@/services/studyService";
+import { extractTextFromFile, recognizeImage } from "@/services/ocrService";
+import {
+  addWordsToWordbook,
+  fetchWordbookWords,
+} from "@/services/wordbookService";
+import { fetchWordInfo, type WordInfo } from "@/services/wordInfoService";
+import type { RecognitionListItem } from "@/types/recognition";
 import { extractEnglishWords, type ExtractedWord } from "@/utils/extractWords";
 import { exportWordInfoToXlsx } from "@/utils/exportXlsx";
+import { fileToBase64, isImageFile, validateUploadFile } from "@/utils/fileToBase64";
 import { isNativeApp } from "@/utils/saveFile";
-import { extractTextFromFile, recognizeImage } from "@/services/ocrService";
-import { fetchWordInfo, type WordInfo } from "@/services/wordInfoService";
-import { addWordsToWordbook, fetchWordbookWords } from "@/services/wordbookService";
-import { saveRecognitionRecord } from "@/services/studyService";
 
 interface PreviewFile {
   id: string;
@@ -43,15 +43,77 @@ interface PreviewFile {
   kind: "image" | "document";
 }
 
+interface MiniStats {
+  todayAdded: number | null;
+  dueCount: number | null;
+  wordbookTotal: number | null;
+}
+
+function formatFileSize(size: number): string {
+  if (!Number.isFinite(size) || size <= 0) return "0 B";
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatWhen(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export const WordOcrPage: React.FC = () => {
+  const navigate = useNavigate();
+
   const [files, setFiles] = useState<PreviewFile[]>([]);
   const [isRecognizing, setIsRecognizing] = useState(false);
   const [results, setResults] = useState<WordInfo[]>([]);
+  const [sourceName, setSourceName] = useState("");
   const [existingWords, setExistingWords] = useState<Set<string>>(new Set());
   const [selectedWords, setSelectedWords] = useState<Set<string>>(new Set());
   const [isAdding, setIsAdding] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+
+  const [recentRecords, setRecentRecords] = useState<RecognitionListItem[]>([]);
+  const [recentLoadingId, setRecentLoadingId] = useState<number | null>(null);
+  const [miniStats, setMiniStats] = useState<MiniStats>({
+    todayAdded: null,
+    dueCount: null,
+    wordbookTotal: null,
+  });
+
+  const filesRef = useRef(files);
+  filesRef.current = files;
+
+  useEffect(
+    () => () => {
+      filesRef.current.forEach((item) => {
+        if (item.preview) URL.revokeObjectURL(item.preview);
+      });
+    },
+    []
+  );
+
+  const loadRecent = useCallback(() => {
+    fetchRecognitionRecords({ pageSize: 3 })
+      .then((response) => setRecentRecords(response.items))
+      .catch(() => setRecentRecords([]));
+  }, []);
+
+  const loadMiniStats = useCallback(() => {
+    fetchStats()
+      .then((stats) =>
+        setMiniStats({
+          todayAdded: stats.todayAdded,
+          dueCount: stats.dueCount,
+          wordbookTotal: stats.wordbookTotal,
+        })
+      )
+      .catch(() =>
+        setMiniStats({ todayAdded: null, dueCount: null, wordbookTotal: null })
+      );
+  }, []);
 
   useEffect(() => {
     fetchWordbookWords()
@@ -59,9 +121,11 @@ export const WordOcrPage: React.FC = () => {
       .catch(() => {
         // 生词本标记失败不影响识别主流程
       });
-  }, []);
+    loadRecent();
+    loadMiniStats();
+  }, [loadRecent, loadMiniStats]);
 
-  const onDrop = useCallback((acceptedFiles: File[]) => {
+  const acceptFiles = useCallback((acceptedFiles: File[]) => {
     const newFiles: PreviewFile[] = [];
     for (const file of acceptedFiles) {
       const validation = validateUploadFile(file);
@@ -89,8 +153,8 @@ export const WordOcrPage: React.FC = () => {
     }
   }, []);
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop,
+  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
+    onDrop: acceptFiles,
     onDropRejected,
     accept: {
       "image/*": [".jpeg", ".jpg", ".png", ".bmp", ".webp"],
@@ -103,22 +167,67 @@ export const WordOcrPage: React.FC = () => {
     multiple: true,
   });
 
+  // Ctrl + V 直接粘贴剪贴板中的截图
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      const pasted: File[] = [];
+      for (let index = 0; index < items.length; index += 1) {
+        const item = items[index];
+        if (!item.type.startsWith("image/")) continue;
+        const file = item.getAsFile();
+        if (file) pasted.push(file);
+      }
+      if (pasted.length > 0) {
+        event.preventDefault();
+        acceptFiles(pasted);
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [acceptFiles]);
+
+  const pasteFromClipboard = useCallback(async () => {
+    try {
+      const clipboard = navigator.clipboard;
+      if (!clipboard || typeof clipboard.read !== "function") {
+        toast.info("当前环境不支持读取剪贴板，请直接按 Ctrl + V 粘贴截图");
+        return;
+      }
+      const items = await clipboard.read();
+      for (const item of items) {
+        const type = item.types.find((value) => value.startsWith("image/"));
+        if (!type) continue;
+        const blob = await item.getType(type);
+        const extension = type.split("/")[1] || "png";
+        const file = new File([blob], `clipboard-${Date.now()}.${extension}`, { type });
+        acceptFiles([file]);
+        return;
+      }
+      toast.info("剪贴板中没有图片，请先复制截图后再试");
+    } catch {
+      toast.info("无法读取剪贴板，请直接按 Ctrl + V 粘贴截图");
+    }
+  }, [acceptFiles]);
+
   const removeFile = useCallback((id: string) => {
     setFiles((prev) => {
       const target = prev.find((f) => f.id === id);
-      if (target) URL.revokeObjectURL(target.preview);
+      if (target && target.preview) URL.revokeObjectURL(target.preview);
       return prev.filter((f) => f.id !== id);
     });
   }, []);
 
   const handleRecognize = useCallback(async () => {
     if (files.length === 0) {
-      toast.error("请先上传至少一张图片");
+      toast.error("请先上传至少一张图片或一个文档");
       return;
     }
 
     setIsRecognizing(true);
     setResults([]);
+    setSourceName(files.length === 1 ? files[0].file.name : `${files.length} 个文件`);
     const toastId = toast.loading("正在识别文件中的单词，请稍候…");
 
     const allWords: ExtractedWord[] = [];
@@ -166,7 +275,7 @@ export const WordOcrPage: React.FC = () => {
         toast.loading(`已识别 ${allWords.length} 个单词和词组，正在查询释义…`, { id: toastId });
       }
 
-      const wordTexts = allWords.map(w => w.text);
+      const wordTexts = allWords.map((w) => w.text);
       const wordInfos = await fetchWordInfo(wordTexts);
 
       // 图片里本来就有中译时优先使用图片中的释义，避免被词典翻译覆盖
@@ -196,17 +305,73 @@ export const WordOcrPage: React.FC = () => {
         perImageResults.map((record) =>
           saveRecognitionRecord({ ...record, status: "success" })
         )
-      );
+      ).then(() => {
+        loadRecent();
+        loadMiniStats();
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : "识别过程出现未知错误";
       toast.error(message, { id: toastId });
     } finally {
       setIsRecognizing(false);
     }
-  }, [files, existingWords]);
+  }, [files, existingWords, loadRecent, loadMiniStats]);
+
+  const openRecentRecord = useCallback(
+    async (record: RecognitionListItem) => {
+      if (record.status !== "success") {
+        toast.info("该记录识别失败，没有可查看的单词");
+        return;
+      }
+      setRecentLoadingId(record.id);
+      try {
+        const detail = await fetchRecognitionDetail(record.id);
+        if (detail.words.length === 0) {
+          toast.info("该记录中没有识别到单词");
+          return;
+        }
+        const infos = await fetchWordInfo(detail.words.map((item) => item.word));
+        const merged = new Map<string, WordInfo>();
+        for (const info of infos) merged.set(info.word.toLowerCase(), info);
+        const words = detail.words.map((item) => {
+          const info = merged.get(item.word.toLowerCase());
+          return {
+            word: item.word,
+            phonetic: info?.phonetic ?? "",
+            translation: info?.translation ?? "",
+          } as WordInfo;
+        });
+
+        setExistingWords((prev) => {
+          const next = new Set(prev);
+          for (const item of detail.words) {
+            if (item.inWordbook) next.add(item.word.toLowerCase());
+          }
+          return next;
+        });
+        setResults(words);
+        setSourceName(detail.imageName || `记录 #${detail.id}`);
+        setSelectedWords(
+          new Set(
+            words
+              .filter((item) => !existingWords.has(item.word.toLowerCase()))
+              .map((item) => item.word)
+          )
+        );
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "加载识别记录失败");
+      } finally {
+        setRecentLoadingId(null);
+      }
+    },
+    [existingWords]
+  );
 
   const selectableWords = useMemo(
-    () => results.filter((item) => !existingWords.has(item.word.toLowerCase())).map((item) => item.word),
+    () =>
+      results
+        .filter((item) => !existingWords.has(item.word.toLowerCase()))
+        .map((item) => item.word),
     [results, existingWords]
   );
 
@@ -229,41 +394,57 @@ export const WordOcrPage: React.FC = () => {
     });
   }, []);
 
-  const handleAddSelected = useCallback(async () => {
-    const selectedItems = results.filter((item) => selectedWords.has(item.word));
-    if (selectedItems.length === 0) {
-      toast.error("请先勾选要收录的单词");
-      return;
-    }
+  const addItems = useCallback(
+    async (items: WordInfo[]) => {
+      if (items.length === 0) {
+        toast.error("没有需要收录的单词");
+        return;
+      }
+      setIsAdding(true);
+      try {
+        const result = await addWordsToWordbook(
+          items.map((item) => ({
+            word: item.word,
+            phonetic: item.phonetic,
+            translation: item.translation,
+          })),
+          "ocr"
+        );
+        if (result.added > 0) {
+          toast.success(`已收录 ${result.added} 个单词到生词本`);
+        }
+        if (result.skipped > 0) {
+          toast.info(`有 ${result.skipped} 个单词已在生词本中`);
+        }
+        setExistingWords((prev) => {
+          const next = new Set(prev);
+          for (const item of items) next.add(item.word.toLowerCase());
+          return next;
+        });
+        setSelectedWords((prev) => {
+          const next = new Set(prev);
+          for (const item of items) next.delete(item.word);
+          return next;
+        });
+        loadMiniStats();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "收录到生词本失败");
+      } finally {
+        setIsAdding(false);
+      }
+    },
+    [loadMiniStats]
+  );
 
-    setIsAdding(true);
-    try {
-      const result = await addWordsToWordbook(
-        selectedItems.map((item) => ({
-          word: item.word,
-          phonetic: item.phonetic,
-          translation: item.translation,
-        })),
-        "ocr"
-      );
-      if (result.added > 0) {
-        toast.success(`已收录 ${result.added} 个单词到生词本`);
-      }
-      if (result.skipped > 0) {
-        toast.info(`有 ${result.skipped} 个单词已在生词本中`);
-      }
-      setExistingWords((prev) => {
-        const next = new Set(prev);
-        for (const item of selectedItems) next.add(item.word.toLowerCase());
-        return next;
-      });
-      setSelectedWords(new Set());
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "收录到生词本失败");
-    } finally {
-      setIsAdding(false);
-    }
-  }, [results, selectedWords]);
+  const handleAddSelected = useCallback(() => {
+    const selectedItems = results.filter((item) => selectedWords.has(item.word));
+    void addItems(selectedItems);
+  }, [results, selectedWords, addItems]);
+
+  const handleAddAll = useCallback(() => {
+    const items = results.filter((item) => !existingWords.has(item.word.toLowerCase()));
+    void addItems(items);
+  }, [results, existingWords, addItems]);
 
   const handleExport = useCallback(async () => {
     if (results.length === 0) {
@@ -288,224 +469,363 @@ export const WordOcrPage: React.FC = () => {
   }, [results]);
 
   const hasResults = results.length > 0;
+  const existingCount = results.length - selectableWords.length;
 
-  const tableRows = useMemo(
-    () =>
-      results.map((item, index) => {
-        const isExisting = existingWords.has(item.word.toLowerCase());
-        return (
-          <TableRow key={`${item.word}-${index}`}>
-            <TableCell>
-              <Checkbox
-                checked={isExisting || selectedWords.has(item.word)}
-                disabled={isExisting}
-                onCheckedChange={(checked) => toggleSelectWord(item.word, checked === true)}
-                aria-label={`选择 ${item.word}`}
-              />
-            </TableCell>
-            <TableCell className="font-medium">{item.word}</TableCell>
-            <TableCell className="text-muted-foreground font-mono">{item.phonetic || "-"}</TableCell>
-            <TableCell>{item.translation || "-"}</TableCell>
-            <TableCell>
-              {isExisting ? (
-                <Badge variant="success">已收录</Badge>
-              ) : (
-                <Badge variant="outline">待收录</Badge>
-              )}
-            </TableCell>
-          </TableRow>
-        );
-      }),
-    [results, existingWords, selectedWords, toggleSelectWord]
-  );
+  const statusText = isRecognizing
+    ? "正在识别，请稍候…"
+    : sourceName
+      ? `来自「${sourceName}」，可勾选后入库`
+      : "等待上传图片";
 
   return (
-    <div className="min-h-screen w-full bg-background text-foreground">
-      <div className="mx-auto max-w-5xl px-4 py-8 md:py-12">
-        <header className="mb-8 md:mb-12">
-          <h1 className="text-2xl font-semibold tracking-tight md:text-3xl text-balance">
-            单词识别工具
-          </h1>
-          <p className="mt-2 text-sm text-muted-foreground md:text-base max-w-prose">
-            上传包含英语单词的图片，或 Excel / Word / PDF 文档，自动识别并生成「单词 / 音标 / 中译」表格，支持识别词组；勾选后可一键收录到生词本，继续复习和测验。
-          </p>
-        </header>
+    <section className="view active">
+      <div className="page-head">
+        <div className="page-head-text">
+          <div className="eyebrow">
+            <span className="eyebrow-dot" />
+            扫描 · 提取 · 入库
+          </div>
+          <h1>单词识别</h1>
+          <p>上传照片、截图或粘贴剪贴板内容，自动提取单词并生成可复习的卡片。</p>
+        </div>
+        <div className="page-actions">
+          <button type="button" className="btn ghost" onClick={() => navigate("/history")}>
+            <History className="icon" strokeWidth={1.8} />
+            识别历史
+          </button>
+          <button
+            type="button"
+            className="btn ghost"
+            disabled={!hasResults || isRecognizing || exporting}
+            onClick={() => setExportOpen(true)}
+          >
+            <FileDown className="icon" strokeWidth={1.8} />
+            导出表格
+          </button>
+          <button type="button" className="btn primary" onClick={() => open()}>
+            <ImageIcon className="icon" strokeWidth={1.8} />
+            上传图片
+          </button>
+        </div>
+      </div>
 
-        <Card className="border border-border bg-card">
-          <CardContent className="p-4 md:p-6">
-            <div
-              {...getRootProps()}
-              className={`
-                cursor-pointer rounded-lg border border-dashed border-border bg-secondary/30
-                px-4 py-8 text-center transition-colors hover:bg-secondary/60 md:py-12
-                ${isDragActive ? "border-primary bg-primary/5" : ""}
-              `}
-            >
-              <input {...getInputProps()} />
-              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-muted">
-                <Upload className="h-5 w-5 text-muted-foreground" />
+      <div className="mini-stats">
+        <div className="mini-stat">
+          <div className="mini-icon blue">
+            <ScanLine className="icon" strokeWidth={1.8} />
+          </div>
+          <div>
+            <span>今日新增</span>
+            <strong>
+              {miniStats.todayAdded ?? "—"} <small>个单词</small>
+            </strong>
+          </div>
+        </div>
+        <div className="mini-stat">
+          <div className="mini-icon amber">
+            <Sparkles className="icon" strokeWidth={1.8} />
+          </div>
+          <div>
+            <span>待复习</span>
+            <strong>
+              {miniStats.dueCount ?? "—"} <small>个单词</small>
+            </strong>
+          </div>
+        </div>
+        <div className="mini-stat">
+          <div className="mini-icon teal">
+            <BookOpen className="icon" strokeWidth={1.8} />
+          </div>
+          <div>
+            <span>生词本</span>
+            <strong>
+              {miniStats.wordbookTotal ?? "—"} <small>个单词</small>
+            </strong>
+          </div>
+        </div>
+      </div>
+
+      <div className="ocr-grid">
+        <div className="ocr-main">
+          <div
+            {...getRootProps()}
+            className={`dropzone${isDragActive ? " dragover" : ""}${isRecognizing ? " scanning" : ""}`}
+            tabIndex={0}
+            role="button"
+            aria-label="上传图片或文档"
+          >
+            <input {...getInputProps()} />
+            <div className="drop-glow" />
+            <div className="drop-grid" />
+            <div className="drop-icon-wrap">
+              <div className="drop-icon">
+                {isRecognizing ? (
+                  <Loader2 className="icon" strokeWidth={1.8} />
+                ) : (
+                  <ImageIcon className="icon" strokeWidth={1.8} />
+                )}
               </div>
-              <p className="mt-4 text-sm font-medium">
-                <span className="sm:hidden">点击选择图片或文档</span>
-                <span className="hidden sm:inline">拖拽图片或文档到此处，或点击选择文件</span>
-              </p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                图片：JPG/PNG/BMP/WebP，单张不超过 3MB；文档：Excel（xlsx/xls/csv）、Word（docx）、PDF、TXT，单个不超过 30MB
-              </p>
+              {!isRecognizing && <span className="drop-pulse" />}
             </div>
+            <h3>{isRecognizing ? "正在识别文件…" : "拖拽图片或文档到这里"}</h3>
+            <p>图片单张 ≤ 3MB；文档单个 ≤ 30MB</p>
+            <div className="drop-formats">
+              <span className="fmt-chip">JPG</span>
+              <span className="fmt-chip">PNG</span>
+              <span className="fmt-chip">BMP</span>
+              <span className="fmt-chip">WebP</span>
+              <span className="fmt-sep" />
+              <span className="fmt-chip doc">Word</span>
+              <span className="fmt-chip doc">Excel</span>
+              <span className="fmt-chip doc">PDF</span>
+              <span className="fmt-chip doc">TXT</span>
+            </div>
+            <div className="drop-actions">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  open();
+                }}
+              >
+                选择文件
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={isRecognizing || files.length === 0}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void handleRecognize();
+                }}
+              >
+                {isRecognizing ? (
+                  <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                ) : (
+                  <ScanLine className="icon" strokeWidth={1.8} />
+                )}
+                {isRecognizing
+                  ? "识别中…"
+                  : `开始识别${files.length > 0 ? `（${files.length}）` : ""}`}
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void pasteFromClipboard();
+                }}
+              >
+                <Keyboard className="icon" strokeWidth={1.8} />
+                从剪贴板粘贴
+              </button>
+            </div>
+            <div className="drop-hint">
+              <kbd>Ctrl</kbd> + <kbd>V</kbd> 可直接粘贴截图
+            </div>
+          </div>
 
-            {files.length > 0 && (
-              <div className="mt-6 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
-                {files.map((item) => (
-                  <div
-                    key={item.id}
-                    className="group relative aspect-square overflow-hidden rounded-md border border-border bg-muted"
+          {files.length > 0 && (
+            <div className="selected-files">
+              {files.map((item) => (
+                <div className="file-chip" key={item.id}>
+                  {item.preview ? (
+                    <img src={item.preview} alt={item.file.name} />
+                  ) : (
+                    <span className="file-icon">
+                      <FileText className="icon" strokeWidth={1.8} />
+                    </span>
+                  )}
+                  <span title={item.file.name}>{item.file.name}</span>
+                  <small>{formatFileSize(item.file.size)}</small>
+                  <button
+                    type="button"
+                    title="移除文件"
+                    aria-label={`移除 ${item.file.name}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      removeFile(item.id);
+                    }}
                   >
-                    {item.kind === "image" ? (
-                      <img
-                        src={item.preview}
-                        alt={item.file.name}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-2 text-center">
-                        <FileText className="h-8 w-8 text-muted-foreground" />
-                        <span className="line-clamp-2 break-all text-xs text-muted-foreground">
-                          {item.file.name}
-                        </span>
-                      </div>
-                    )}
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="icon"
-                      onClick={() => removeFile(item.id)}
-                      className="absolute right-2 top-2 h-7 w-7 rounded-full opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100"
-                      aria-label="删除图片"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
+                    <X className="icon" strokeWidth={2} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="panel recent-panel">
+            <div className="panel-head">
+              <div>
+                <h3>最近识别</h3>
+                <p>点击任意一条记录，查看并挑选其中的单词</p>
+              </div>
+              <button type="button" className="text-btn" onClick={() => navigate("/history")}>
+                查看全部
+              </button>
+            </div>
+            {recentRecords.length === 0 ? (
+              <p className="recent-empty">还没有识别记录，上传第一张图片开始吧。</p>
+            ) : (
+              <div className="recent-grid">
+                {recentRecords.map((record) => (
+                  <div
+                    key={record.id}
+                    className="recent-item"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => void openRecentRecord(record)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        void openRecentRecord(record);
+                      }
+                    }}
+                  >
+                    <div className="recent-thumb">
+                      {recentLoadingId === record.id ? (
+                        <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                      ) : (
+                        <FileText className="icon" strokeWidth={1.8} />
+                      )}
+                      <span className="thumb-count">{record.word_count} 词</span>
+                    </div>
+                    <div className="recent-name" title={record.image_name}>
+                      {record.image_name}
+                    </div>
+                    <div className="recent-meta">
+                      <span>{formatWhen(record.created_at)}</span>
+                      <span>{record.status === "success" ? "已识别" : "识别失败"}</span>
+                    </div>
                   </div>
                 ))}
               </div>
             )}
+          </div>
+        </div>
 
-            <div className="mt-6 flex flex-col gap-3 md:flex-row">
-              <Button
-                onClick={handleRecognize}
-                disabled={isRecognizing || files.length === 0}
-                className="w-full md:w-auto"
-              >
-                {isRecognizing ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <ScanLine className="mr-2 h-4 w-4" />
-                )}
-                {isRecognizing ? "识别中…" : "开始识别"}
-              </Button>
-
-              <Button
-                onClick={handleAddSelected}
-                disabled={
-                  !hasResults || isRecognizing || isAdding || selectedWords.size === 0
-                }
-                className="w-full md:w-auto"
-              >
-                {isAdding ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <BookPlus className="mr-2 h-4 w-4" />
-                )}
-                收录选中{selectedWords.size > 0 ? `（${selectedWords.size}）` : ""}
-              </Button>
-
-              <Button
-                variant="secondary"
-                onClick={() => setExportOpen(true)}
-                disabled={!hasResults || isRecognizing || exporting}
-                className="w-full md:w-auto"
-              >
-                <FileDown className="mr-2 h-4 w-4" />
-                导出表格
-              </Button>
+        <aside className="panel ocr-side">
+          <div className="panel-head">
+            <div>
+              <h3>识别结果</h3>
+              <p>{statusText}</p>
             </div>
-          </CardContent>
-        </Card>
+            <span className="badge">{results.length} 个单词</span>
+          </div>
 
-        {hasResults && (
-          <section className="mt-8 md:mt-12">
-            <div className="mb-4 flex flex-wrap items-end justify-between gap-2">
-              <h2 className="text-lg font-medium tracking-tight">单词表格</h2>
-              <p className="text-xs text-muted-foreground">
-                已收录 {results.length - selectableWords.length} / {results.length}，勾选后可一键加入生词本
-              </p>
+          {!hasResults ? (
+            <div className="ocr-empty">
+              <div className="empty-illustration">
+                <ScanLine className="icon" strokeWidth={1.8} />
+              </div>
+              <h4>{isRecognizing ? "正在识别…" : "还没有识别结果"}</h4>
+              <p>上传图片 / 文档，或点击左侧的最近识别记录，单词会显示在这里。</p>
+              {!isRecognizing && (
+                <div className="empty-tips">
+                  <span>自动去重</span>
+                  <span>智能释义</span>
+                  <span>勾选入库</span>
+                </div>
+              )}
             </div>
-            <Card className="border border-border bg-card overflow-hidden">
-              <div className="hidden w-full overflow-x-auto lg:block">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="w-10">
-                        <Checkbox
-                          checked={allSelectableSelected}
-                          disabled={selectableWords.length === 0}
-                          onCheckedChange={(checked) => toggleSelectAll(checked === true)}
-                          aria-label="全选待收录单词"
-                        />
-                      </TableHead>
-                      <TableHead className="whitespace-nowrap">单词/词组</TableHead>
-                      <TableHead className="whitespace-nowrap">音标</TableHead>
-                      <TableHead className="whitespace-nowrap">中译</TableHead>
-                      <TableHead className="whitespace-nowrap">生词本</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>{tableRows}</TableBody>
-                </Table>
+          ) : (
+            <>
+              <div className="ocr-select-bar">
+                <label className="check-line">
+                  <input
+                    type="checkbox"
+                    checked={allSelectableSelected}
+                    disabled={selectableWords.length === 0}
+                    onChange={(event) => toggleSelectAll(event.target.checked)}
+                  />
+                  <span>全选</span>
+                </label>
+                <span className="muted-text">
+                  已选 <strong>{selectedWords.size}</strong> / {selectableWords.length} 个
+                </span>
               </div>
 
-              <div className="divide-y lg:hidden">
+              <div className="ocr-results">
                 {results.map((item, index) => {
                   const isExisting = existingWords.has(item.word.toLowerCase());
+                  const isSelected = selectedWords.has(item.word);
                   return (
-                    <div key={`${item.word}-${index}`} className="flex items-start gap-3 p-3">
-                      <Checkbox
-                        checked={isExisting || selectedWords.has(item.word)}
-                        disabled={isExisting}
-                        onCheckedChange={(checked) =>
-                          toggleSelectWord(item.word, checked === true)
-                        }
+                    <label
+                      key={`${item.word}-${index}`}
+                      className={`result-item${isSelected || isExisting ? " selected" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        className="result-check"
+                        checked={isExisting || isSelected}
+                        disabled={isExisting || isAdding}
+                        onChange={(event) => toggleSelectWord(item.word, event.target.checked)}
                         aria-label={`选择 ${item.word}`}
-                        className="mt-1"
                       />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <p className="truncate text-sm font-medium">{item.word}</p>
-                          <Badge
-                            variant={isExisting ? "success" : "outline"}
-                            className="shrink-0"
-                          >
-                            {isExisting ? "已收录" : "待收录"}
-                          </Badge>
-                        </div>
-                        <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                          {item.phonetic || "-"}
-                        </p>
-                        <p className="mt-1 line-clamp-2 text-sm">{item.translation || "-"}</p>
+                      <div className="result-main">
+                        <div className="result-word">{item.word}</div>
+                        <div className="result-phonetic">{item.phonetic || "—"}</div>
+                        <div className="result-meaning">{item.translation || "暂无释义"}</div>
                       </div>
-                    </div>
+                      <button
+                        type="button"
+                        className={`result-add${isExisting ? " added" : ""}`}
+                        disabled={isExisting || isAdding}
+                        title={isExisting ? "已在生词本" : "加入生词本"}
+                        onClick={(event) => {
+                          event.preventDefault();
+                          void addItems([item]);
+                        }}
+                      >
+                        {isExisting ? (
+                          <Check className="icon" strokeWidth={2} />
+                        ) : (
+                          <Plus className="icon" strokeWidth={2} />
+                        )}
+                      </button>
+                    </label>
                   );
                 })}
               </div>
-            </Card>
-          </section>
-        )}
 
-        {!hasResults && !isRecognizing && (
-          <div className="mt-12 flex flex-col items-center justify-center rounded-lg border border-dashed border-border bg-secondary/20 py-12 text-center">
-            <FileImage className="h-10 w-10 text-muted-foreground" />
-            <p className="mt-4 text-sm text-muted-foreground">上传图片或文档并点击「开始识别」即可生成表格</p>
-          </div>
-        )}
+              <div className="ocr-foot">
+                <div className="ocr-foot-meta">
+                  <span className="truncate" title={sourceName}>
+                    {sourceName || "识别结果"}
+                  </span>
+                  <span>
+                    已收录 {existingCount} / {results.length}
+                  </span>
+                </div>
+                <div className="ocr-foot-actions">
+                  <button
+                    type="button"
+                    className="btn ghost"
+                    disabled={isAdding || selectedWords.size === 0}
+                    onClick={handleAddSelected}
+                  >
+                    {isAdding ? (
+                      <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                    ) : (
+                      <Check className="icon" strokeWidth={1.8} />
+                    )}
+                    加入选中（{selectedWords.size}）
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={isAdding || selectableWords.length === 0}
+                    onClick={handleAddAll}
+                  >
+                    <Plus className="icon" strokeWidth={1.8} />
+                    全部加入
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </aside>
       </div>
 
       <ExportDialog
@@ -518,7 +838,7 @@ export const WordOcrPage: React.FC = () => {
         busy={exporting}
         onConfirm={() => void handleExport()}
       />
-    </div>
+    </section>
   );
 };
 

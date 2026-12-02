@@ -1,48 +1,103 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { CheckCircle2, ListChecks, Loader2, RefreshCw, XCircle } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import {
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Keyboard,
+  Lightbulb,
+  Loader2,
+  Play,
+  RotateCcw,
+  Target,
+  Volume2,
+  XCircle,
+} from "lucide-react";
 import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Progress } from "@/components/ui/progress";
 import { fetchQuiz, submitQuizResult } from "@/services/studyService";
 import type { QuizQuestion } from "@/types/study";
-import { cn } from "@/lib/utils";
+import { canSpeak, speakWord } from "@/utils/speech";
 
 type Phase = "idle" | "playing" | "result";
 type QuizMode = "choice" | "spelling";
 
-interface Answer {
-  id: number;
-  correct: boolean;
-}
-
-const QUIZ_SIZE = 10;
+const QUIZ_SIZES = [10, 20, 30];
+const GIVE_UP = "__give_up__";
 
 function normalizeAnswer(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/g, " ");
 }
 
+/** 按单词长度保留少量可见字母：长度 6 保留 2 个，长度 9 保留 3 个，其余挖空 */
+function maskWord(word: string): { ch: string; blank: boolean }[] {
+  const result: { ch: string; blank: boolean }[] = [];
+  let index = 0;
+  while (index < word.length) {
+    if (/[A-Za-z]/.test(word[index])) {
+      let end = index;
+      while (end < word.length && /[A-Za-z]/.test(word[end])) end += 1;
+      const part = word.slice(index, end);
+      const visibleCount = part.length <= 2 ? 1 : Math.max(1, Math.floor(part.length / 3));
+      const visible = new Set<number>([0]);
+      const extra = visibleCount - 1;
+      for (let step = 1; step <= extra; step += 1) {
+        visible.add(Math.round((step * (part.length - 1)) / (extra + 1)));
+      }
+      for (let offset = 0; offset < part.length; offset += 1) {
+        result.push({ ch: part[offset], blank: !visible.has(offset) });
+      }
+      index = end;
+    } else {
+      result.push({ ch: word[index], blank: false });
+      index += 1;
+    }
+  }
+  return result;
+}
+
+function maxStreak(results: Record<number, boolean>, questions: QuizQuestion[]): number {
+  let best = 0;
+  let current = 0;
+  for (const question of questions) {
+    if (results[question.id] === true) {
+      current += 1;
+      best = Math.max(best, current);
+    } else {
+      current = 0;
+    }
+  }
+  return best;
+}
+
 export default function QuizPage() {
+  const navigate = useNavigate();
+
   const [phase, setPhase] = useState<Phase>("idle");
   const [quizMode, setQuizMode] = useState<QuizMode>("choice");
+  const [quizSize, setQuizSize] = useState(10);
   const [loading, setLoading] = useState(false);
   const [questions, setQuestions] = useState<QuizQuestion[]>([]);
   const [index, setIndex] = useState(0);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [responses, setResponses] = useState<Record<number, string>>({});
+  const [results, setResults] = useState<Record<number, boolean>>({});
   const [spellingInput, setSpellingInput] = useState("");
   const [composing, setComposing] = useState(false);
-  const [answers, setAnswers] = useState<Answer[]>([]);
+  const [streak, setStreak] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
   const [emptyMessage, setEmptyMessage] = useState("");
+
+  const current = phase === "playing" ? questions[index] : null;
+  const answeredCount = questions.filter((item) => responses[item.id] !== undefined).length;
+  const correctCount = questions.filter((item) => results[item.id] === true).length;
+  const wrongCount = questions.filter((item) => results[item.id] === false).length;
 
   const startQuiz = useCallback(async () => {
     setLoading(true);
     setEmptyMessage("");
     try {
-      const result = await fetchQuiz(QUIZ_SIZE, quizMode);
+      const result = await fetchQuiz(quizSize, quizMode);
       if (result.questions.length === 0) {
         setEmptyMessage(result.message || "暂时无法生成测验");
         setPhase("idle");
@@ -50,59 +105,95 @@ export default function QuizPage() {
       }
       setQuestions(result.questions);
       setIndex(0);
-      setSelected(null);
+      setResponses({});
+      setResults({});
       setSpellingInput("");
-      setAnswers([]);
+      setStreak(0);
       setPhase("playing");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "生成测验失败");
     } finally {
       setLoading(false);
     }
-  }, [quizMode]);
+  }, [quizMode, quizSize]);
 
-  const current = phase === "playing" ? questions[index] : null;
+  const choose = useCallback(
+    (option: string) => {
+      if (!current || responses[current.id] !== undefined) return;
+      const correct = option === current.answer;
+      setResponses((prev) => ({ ...prev, [current.id]: option }));
+      setResults((prev) => ({ ...prev, [current.id]: correct }));
+      setStreak((prev) => (correct ? prev + 1 : 0));
+    },
+    [current, responses]
+  );
 
-  const choose = (option: string) => {
-    if (!current || selected !== null) return;
-    setSelected(option);
-    setAnswers((prev) => [...prev, { id: current.id, correct: option === current.answer }]);
-  };
-
-  const submitSpelling = () => {
-    if (!current || selected !== null || !spellingInput.trim()) return;
+  const submitSpelling = useCallback(() => {
+    if (!current || responses[current.id] !== undefined || !spellingInput.trim()) return;
     const correct = normalizeAnswer(spellingInput) === normalizeAnswer(current.answer);
-    setSelected(spellingInput);
-    setAnswers((prev) => [...prev, { id: current.id, correct }]);
-  };
+    setResponses((prev) => ({ ...prev, [current.id]: spellingInput }));
+    setResults((prev) => ({ ...prev, [current.id]: correct }));
+    setStreak((prev) => (correct ? prev + 1 : 0));
+  }, [current, responses, spellingInput]);
 
-  // 点击提示后直接放弃：记为答错，进入错词队列，且不可回退
-  const giveUp = () => {
-    if (!current || selected !== null || current.type !== "spelling") return;
-    setSelected("__give_up__");
-    setAnswers((prev) => [...prev, { id: current.id, correct: false }]);
-  };
+  const giveUp = useCallback(() => {
+    if (!current || responses[current.id] !== undefined || current.type !== "spelling") return;
+    setResponses((prev) => ({ ...prev, [current.id]: GIVE_UP }));
+    setResults((prev) => ({ ...prev, [current.id]: false }));
+    setStreak(0);
+  }, [current, responses]);
 
-  const next = async () => {
-    if (!current) return;
-    if (index + 1 < questions.length) {
-      setIndex((i) => i + 1);
-      setSelected(null);
+  const goTo = useCallback(
+    (target: number) => {
+      if (questions.length === 0) return;
+      const nextIndex = Math.min(questions.length - 1, Math.max(0, target));
+      setIndex(nextIndex);
       setSpellingInput("");
+    },
+    [questions.length]
+  );
+
+  const finish = useCallback(async () => {
+    if (submitting) return;
+    const unanswered = questions.filter((item) => responses[item.id] === undefined).length;
+    if (unanswered > 0 && !window.confirm(`还有 ${unanswered} 题未作答，确定提交测验吗？`)) {
       return;
     }
-
+    setSubmitting(true);
     try {
-      await submitQuizResult(answers);
+      const payload = questions
+        .filter((item) => responses[item.id] !== undefined)
+        .map((item) => ({ id: item.id, correct: results[item.id] === true }));
+      if (payload.length > 0) {
+        await submitQuizResult(payload);
+      } else {
+        toast.info("本次没有作答的题目，未保存成绩");
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "保存测验结果失败");
+    } finally {
+      setSubmitting(false);
+      setPhase("result");
     }
-    setPhase("result");
-  };
+  }, [questions, responses, results, submitting]);
 
   useEffect(() => {
-    if (!current || selected !== null || current.type === "spelling") return;
+    if (phase !== "playing") return;
     const handler = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input,textarea,select")) return;
+      if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        goTo(index - 1);
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        goTo(index + 1);
+        return;
+      }
+      if (!current || current.type === "spelling") return;
+      if (responses[current.id] !== undefined) return;
       const position = Number.parseInt(event.key, 10);
       if (position >= 1 && position <= current.options.length) {
         choose(current.options[position - 1]);
@@ -110,175 +201,108 @@ export default function QuizPage() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  });
+  }, [phase, current, index, responses, choose, goTo]);
 
-  if (phase === "idle") {
-    return (
-      <div className="mx-auto max-w-3xl px-4 py-12">
-        <Card>
-          <CardContent className="flex flex-col items-center px-6 py-14 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-secondary">
-              <ListChecks className="h-6 w-6" />
-            </div>
-            <h1 className="mt-4 text-lg font-semibold">单词测验</h1>
-            <p className="mt-1 text-sm text-muted-foreground">
-              <span className="sm:hidden">随机抽最多 {QUIZ_SIZE} 个单词，答错自动进入复习。</span>
-              <span className="hidden sm:inline">
-                从生词本随机抽取最多 {QUIZ_SIZE} 个单词。答错的单词会自动回到复习队列。
-              </span>
-            </p>
-            <div className="mt-5 flex gap-2">
-              <Button
-                size="sm"
-                variant={quizMode === "choice" ? "default" : "outline"}
-                onClick={() => setQuizMode("choice")}
-              >
-                选择题
-              </Button>
-              <Button
-                size="sm"
-                variant={quizMode === "spelling" ? "default" : "outline"}
-                onClick={() => setQuizMode("spelling")}
-              >
-                拼写题
-              </Button>
-            </div>
-            <p className="mt-2 text-xs text-muted-foreground">
-              {quizMode === "choice"
-                ? "英译中 / 中译英混排，适合快速复习。"
-                : "看中文写英文，检验拼写掌握程度。"}
-            </p>
-            {emptyMessage && <p className="mt-4 text-sm text-amber-700">{emptyMessage}</p>}
-            <div className="mt-6 flex flex-col gap-2 sm:flex-row">
-              <Button asChild variant="outline">
-                <Link to="/wordbook">查看生词本</Link>
-              </Button>
-              <Button onClick={() => void startQuiz()} disabled={loading}>
-                {loading ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <ListChecks className="mr-2 h-4 w-4" />
-                )}
-                开始测验
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+  const typeLabel = (question: QuizQuestion) =>
+    question.type === "spelling"
+      ? "补全缺失的字母"
+      : question.type === "en2zh"
+        ? "选择正确的中文释义"
+        : "选择正确的英文单词";
+
+  const speak = () => {
+    if (!current) return;
+    if (!canSpeak()) {
+      toast.info("当前环境不支持语音朗读");
+      return;
+    }
+    speakWord(current.word, "US");
+  };
+
+  const renderSetup = () => (
+    <div className="quiz-setup-state">
+      <div className="setup-illustration">
+        <Target className="icon" strokeWidth={1.8} />
       </div>
-    );
-  }
-
-  if (phase === "result") {
-    const correctCount = answers.filter((answer) => answer.correct).length;
-    const wrongQuestions = questions.filter(
-      (question) => answers.find((answer) => answer.id === question.id)?.correct === false
-    );
-    const score = questions.length > 0 ? Math.round((correctCount / questions.length) * 100) : 0;
-
-    return (
-      <div className="mx-auto max-w-2xl px-4 py-8">
-        <Card>
-          <CardContent className="px-6 py-10">
-            <div className="flex flex-col items-center text-center">
-              <div
-                className={cn(
-                  "flex h-14 w-14 items-center justify-center rounded-full",
-                  score >= 60 ? "bg-emerald-100" : "bg-amber-100"
-                )}
-              >
-                {score >= 60 ? (
-                  <CheckCircle2 className="h-7 w-7 text-emerald-600" />
-                ) : (
-                  <XCircle className="h-7 w-7 text-amber-600" />
-                )}
-              </div>
-              <h1 className="mt-4 text-xl font-semibold">得分 {score} 分</h1>
-              <p className="mt-1 text-sm text-muted-foreground">
-                共 {questions.length} 题，答对 {correctCount} 题，答错 {questions.length - correctCount} 题。
-              </p>
-            </div>
-
-            {wrongQuestions.length > 0 && (
-              <div className="mt-8">
-                <h2 className="text-sm font-medium">错题回顾</h2>
-                <div className="mt-3 space-y-2">
-                  {wrongQuestions.map((question) => (
-                    <div key={question.id} className="rounded-lg border p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium">{question.word}</span>
-                        <Badge variant="destructive">答错</Badge>
-                      </div>
-                      <p className="mt-1 font-mono text-xs text-muted-foreground">
-                        {question.phonetic || "-"}
-                      </p>
-                      <p className="mt-1 text-sm">{question.translation}</p>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        正确答案：{question.answer}
-                      </p>
-                    </div>
-                  ))}
-                </div>
-                <p className="mt-3 text-xs text-muted-foreground">
-                  错题已自动加入复习队列，可以马上去复习巩固。
-                </p>
-              </div>
-            )}
-
-            <div className="mt-8 flex flex-col gap-2 sm:flex-row">
-              <Button variant="outline" className="flex-1" onClick={() => void startQuiz()} disabled={loading}>
-                <RefreshCw className="mr-2 h-4 w-4" />
-                再来一组
-              </Button>
-              <Button asChild className="flex-1">
-                <Link to="/review?mode=wrong">去复习错题</Link>
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+      <h2>准备好开始测验了吗？</h2>
+      <p>
+        在右上角选择题型和题量，确认后立即生成题目。
+        <br />
+        测验开始后，题型与题量不可更改。
+      </p>
+      <div className="setup-meta">
+        题型：<strong>{quizMode === "choice" ? "选择题" : "挖空题"}</strong> · 已选{" "}
+        <strong>{quizSize}</strong> 题
       </div>
-    );
-  }
-
-  if (!current) return null;
-
-  const isAnswered = selected !== null;
-  const isCorrect =
-    selected !== null &&
-    (current.type === "spelling"
-      ? normalizeAnswer(selected) === normalizeAnswer(current.answer)
-      : selected === current.answer);
-
-  return (
-    <div className="mx-auto max-w-2xl px-4 py-8">
-      <header className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">测验</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            第 {index + 1} / {questions.length} 题
-          </p>
-        </div>
-        <Badge variant="secondary" className="self-start sm:self-auto">
-          {current.type === "spelling" ? "拼写" : current.type === "en2zh" ? "英译中" : "中译英"}
-        </Badge>
-      </header>
-
-      <Progress value={((index + (isAnswered ? 1 : 0)) / questions.length) * 100} className="mb-6" />
-
-      <Card>
-        <CardContent className="px-4 py-6 sm:px-6 sm:py-8">
-          <p className="break-words text-center text-3xl font-semibold tracking-tight md:text-4xl">
-            {current.prompt}
-          </p>
-          {current.type === "en2zh" && current.phonetic && (
-            <p className="mt-2 text-center font-mono text-sm text-muted-foreground">
-              {current.phonetic}
-            </p>
+      {emptyMessage && <p className="setup-warning">{emptyMessage}</p>}
+      <div>
+        <button
+          type="button"
+          className="btn primary lg"
+          onClick={() => void startQuiz()}
+          disabled={loading}
+        >
+          {loading ? (
+            <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+          ) : (
+            <Play className="icon" strokeWidth={1.8} />
           )}
+          {loading ? "正在生成题目…" : "开始测验"}
+        </button>
+      </div>
+    </div>
+  );
 
-          {current.type === "spelling" ? (
-            <div className="mt-8">
-              <Input
-                value={spellingInput}
+  const renderPlaying = () => {
+    if (!current) return null;
+    const answered = responses[current.id] !== undefined;
+    const correct = results[current.id] === true;
+    const masked = maskWord(current.word);
+
+    return (
+      <>
+        <div className="quiz-tag">
+          <Target className="icon" strokeWidth={1.8} />
+          {typeLabel(current)}
+        </div>
+
+        <div className={`quiz-prompt${current.type === "en2zh" ? "" : " cn"}`}>
+          {current.type === "en2zh" ? current.word : current.translation}
+        </div>
+
+        {current.type !== "zh2en" && current.phonetic && (
+          <div className="phonetic-row">
+            <span className="phonetic-text">{current.phonetic}</span>
+            {current.type === "en2zh" && (
+              <button
+                type="button"
+                className="sound-btn sm"
+                title="朗读单词"
+                disabled={!canSpeak()}
+                onClick={speak}
+              >
+                <Volume2 className="icon" strokeWidth={1.8} />
+              </button>
+            )}
+          </div>
+        )}
+
+        {current.type === "spelling" ? (
+          <div className="spell-box">
+            <div className="spell-word">
+              {masked.map((item, itemIndex) => (
+                <span
+                  key={`${item.ch}-${itemIndex}`}
+                  className={`ch${item.blank ? " blank" : ""}`}
+                >
+                  {item.blank ? "" : item.ch}
+                </span>
+              ))}
+            </div>
+            <div className="spell-row">
+              <input
+                type="text"
+                value={answered ? (responses[current.id] === GIVE_UP ? "" : responses[current.id]) : spellingInput}
                 onChange={(event) => setSpellingInput(event.target.value)}
                 onCompositionStart={() => setComposing(true)}
                 onCompositionEnd={() => setComposing(false)}
@@ -288,91 +312,386 @@ export default function QuizPage() {
                     submitSpelling();
                   }
                 }}
-                placeholder="输入英文单词"
-                disabled={isAnswered}
+                placeholder="输入完整单词"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={answered}
                 autoFocus
-                className="text-center text-lg"
               />
-              {!isAnswered && (
-                <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-                  <Button
-                    className="flex-1"
+              {!answered && (
+                <>
+                  <button
+                    type="button"
+                    className="btn primary"
                     onClick={submitSpelling}
                     disabled={!spellingInput.trim()}
                   >
-                    提交答案
-                  </Button>
-                  <Button
-                    variant="outline"
-                    className="text-sm sm:text-[18px]"
-                    onClick={giveUp}
-                  >
-                    提示
-                  </Button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="mt-8 grid gap-2">
-              {current.options.map((option, optionIndex) => {
-                const isPicked = selected === option;
-                const isAnswer = option === current.answer;
-                return (
-                  <button
-                    key={option}
-                    type="button"
-                    onClick={() => choose(option)}
-                    disabled={isAnswered}
-                    className={cn(
-                      "flex items-center justify-between rounded-lg border px-4 py-3 text-left text-sm transition-colors",
-                      !isAnswered && "hover:bg-accent",
-                      isAnswered && isAnswer && "border-emerald-300 bg-emerald-50 text-emerald-800",
-                      isAnswered && isPicked && !isAnswer && "border-red-300 bg-red-50 text-red-800",
-                      isAnswered && !isPicked && !isAnswer && "opacity-60"
-                    )}
-                  >
-                    <span className="flex items-center gap-3">
-                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs">
-                        {optionIndex + 1}
-                      </span>
-                      {option}
-                    </span>
-                    {isAnswered && isAnswer && <CheckCircle2 className="h-4 w-4 shrink-0" />}
-                    {isAnswered && isPicked && !isAnswer && <XCircle className="h-4 w-4 shrink-0" />}
+                    确认拼写
                   </button>
-                );
-              })}
-            </div>
-          )}
-
-          {isAnswered && (
-            <div className="mt-6">
-              <p
-                className={cn(
-                  "text-center text-sm font-medium",
-                  isCorrect ? "text-emerald-700" : "text-red-700"
-                )}
-              >
-                {isCorrect ? "回答正确" : `回答错误，正确答案：${current.answer}`}
-              </p>
-              {current.type === "spelling" && (
-                <p className="mt-1 text-center text-sm text-muted-foreground">
-                  {selected === "__give_up__" ? "已标记为不熟悉" : `你的答案：${selected}`}
-                </p>
+                  <button type="button" className="btn ghost" onClick={giveUp}>
+                    <Lightbulb className="icon" strokeWidth={1.8} />
+                    提示
+                  </button>
+                </>
               )}
-              <Button className="mt-4 w-full" onClick={() => void next()}>
-                {index + 1 < questions.length ? "下一题" : "查看结果"}
-              </Button>
+            </div>
+            <p className="spell-hint">提示：根据音标和释义补全缺失的字母。</p>
+          </div>
+        ) : (
+          <div className="quiz-options">
+            {current.options.map((option, optionIndex) => {
+              const isAnswer = option === current.answer;
+              const isPicked = responses[current.id] === option;
+              const className = !answered
+                ? ""
+                : isAnswer
+                  ? "correct"
+                  : isPicked
+                    ? "wrong"
+                    : "dimmed";
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  className={`quiz-option ${className}`.trim()}
+                  onClick={() => choose(option)}
+                  disabled={answered}
+                >
+                  <span className="opt-key">{optionIndex + 1}</span>
+                  <span>{option}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {answered && (
+          <div className={`quiz-feedback${correct ? "" : " wrong"}`}>
+            <div className="feedback-icon">
+              {correct ? (
+                <CheckCircle2 className="icon" strokeWidth={1.8} />
+              ) : (
+                <XCircle className="icon" strokeWidth={1.8} />
+              )}
+            </div>
+            <div>
+              <strong>{correct ? "回答正确" : "回答错误"}</strong>
+              <p>
+                {correct
+                  ? "很好，继续保持。"
+                  : current.type === "spelling"
+                    ? `正确答案：${current.answer}`
+                    : `正确答案：${current.answer}`}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="quiz-actions">
+          <button
+            type="button"
+            className="btn ghost"
+            disabled={index <= 0}
+            onClick={() => goTo(index - 1)}
+          >
+            <ArrowLeft className="icon" strokeWidth={1.8} />
+            上一题
+          </button>
+          <div className="quiz-actions-right">
+            {index < questions.length - 1 && (
+              <button type="button" className="btn ghost" onClick={() => goTo(index + 1)}>
+                下一题
+                <ArrowRight className="icon" strokeWidth={1.8} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void finish()}
+              disabled={submitting}
+            >
+              {submitting ? (
+                <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+              ) : (
+                <CheckCircle2 className="icon" strokeWidth={1.8} />
+              )}
+              提交测验
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  };
+
+  const renderSide = (badge: string) => (
+    <aside className="quiz-side">
+      <div className="panel">
+        <div className="panel-head">
+          <h3>本轮成绩</h3>
+          <span className="badge soft">{badge}</span>
+        </div>
+        <div className="session-stats">
+          <div className="session-stat">
+            <span>已答对</span>
+            <strong>{correctCount}</strong>
+          </div>
+          <div className="session-stat">
+            <span>已答错</span>
+            <strong>{wrongCount}</strong>
+          </div>
+          <div className="session-stat">
+            <span>连击</span>
+            <strong>{streak}</strong>
+          </div>
+        </div>
+      </div>
+      <div className="panel">
+        <div className="panel-head">
+          <h3>题组</h3>
+          <span className="badge">
+            {questions.length > 0 ? `${questions.length} 题` : `${quizSize} 题`}
+          </span>
+        </div>
+        {questions.length > 0 ? (
+          <div className="quiz-dots">
+            {questions.map((question, questionIndex) => {
+              const state =
+                results[question.id] === true
+                  ? "correct"
+                  : results[question.id] === false
+                    ? "wrong"
+                    : responses[question.id] !== undefined
+                      ? "answered"
+                      : "";
+              return (
+                <button
+                  key={question.id}
+                  type="button"
+                  className={`quiz-dot${questionIndex === index ? " current" : ""}${
+                    state ? ` ${state}` : ""
+                  }`}
+                  title={`第 ${questionIndex + 1} 题`}
+                  onClick={() => goTo(questionIndex)}
+                >
+                  {questionIndex + 1}
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="quiz-dots-empty">开始测验后，这里会显示每道题的状态。</p>
+        )}
+      </div>
+      <div className="panel tip-panel">
+        <div className="tip-icon">
+          <Keyboard className="icon" strokeWidth={1.8} />
+        </div>
+        <div>
+          <strong>快捷键</strong>
+          <p>
+            <kbd>1</kbd>–<kbd>4</kbd> 选择答案，<kbd>←</kbd> <kbd>→</kbd> 切换题目。
+          </p>
+        </div>
+      </div>
+    </aside>
+  );
+
+  if (phase === "result") {
+    const total = questions.length;
+    const skipped = total - answeredCount;
+    const score = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+    const bestStreak = maxStreak(results, questions);
+    const wrongQuestions = questions.filter((item) => results[item.id] === false);
+    const title = score >= 80 ? "表现出色" : score >= 60 ? "继续加油" : "需要多练几遍";
+
+    return (
+      <section className="view active">
+        <div className="quiz-result">
+          <div className="result-card">
+            <div className="score-ring">
+              <svg viewBox="0 0 120 120">
+                <circle className="ring-bg" cx="60" cy="60" r="52" />
+                <circle
+                  className="ring-fg"
+                  cx="60"
+                  cy="60"
+                  r="52"
+                  style={{ strokeDashoffset: 327 - 327 * (score / 100) }}
+                />
+              </svg>
+              <div className="score-ring-text">
+                <strong>{score}</strong>
+                <span>分</span>
+              </div>
+            </div>
+            <h2>{title}</h2>
+            <p>
+              答对 {correctCount} / {total} 题，正确率 {score}%。
+            </p>
+            <div className="result-breakdown">
+              <div>
+                <span className="dot green" />
+                答对 <strong>{correctCount}</strong>
+              </div>
+              <div>
+                <span className="dot red" />
+                答错 <strong>{wrongCount}</strong>
+              </div>
+              <div>
+                <span className="dot amber" />
+                未作答 <strong>{skipped}</strong>
+              </div>
+              <div>
+                <span className="dot amber" />
+                最长连击 <strong>{bestStreak}</strong>
+              </div>
+            </div>
+            <div className="complete-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void startQuiz()}
+                disabled={loading}
+              >
+                {loading ? (
+                  <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                ) : (
+                  <RotateCcw className="icon" strokeWidth={1.8} />
+                )}
+                再来一组
+              </button>
+              <button type="button" className="btn ghost" onClick={() => navigate("/wordbook")}>
+                <BookOpen className="icon" strokeWidth={1.8} />
+                查看生词本
+              </button>
+              {wrongQuestions.length > 0 && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => navigate("/review?mode=wrong")}
+                >
+                  去复习错题
+                </button>
+              )}
+            </div>
+          </div>
+
+          {wrongQuestions.length > 0 && (
+            <div className="panel result-review">
+              <div className="panel-head">
+                <div>
+                  <h3>错题回顾</h3>
+                  <p>错题已自动回到复习队列，建议尽快巩固。</p>
+                </div>
+                <span className="badge warn">{wrongQuestions.length} 题</span>
+              </div>
+              <div className="result-review-list">
+                {wrongQuestions.map((question) => (
+                  <div className="result-review-item" key={question.id}>
+                    <div className="result-review-word">
+                      <strong>{question.word}</strong>
+                      <span className="phonetic-text">{question.phonetic || "—"}</span>
+                      <p>{question.translation || "暂无释义"}</p>
+                    </div>
+                    <div className="result-review-meta">
+                      <span>
+                        你的答案：
+                        {responses[question.id] === GIVE_UP
+                          ? "未作答（已看提示）"
+                          : responses[question.id] || "未作答"}
+                      </span>
+                      <span>正确答案：{question.answer}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
-        </CardContent>
-      </Card>
+        </div>
+      </section>
+    );
+  }
 
-      <p className="mt-4 hidden text-center text-[21px] text-muted-foreground lg:block">
-        {current.type === "spelling"
-          ? "输入答案后按回车提交"
-          : "按数字键 1-4 可以快速选择答案"}
-      </p>
-    </div>
+  return (
+    <section className="view active">
+      <div className="page-head">
+        <div className="page-head-text">
+          <div className="eyebrow">
+            <span className="eyebrow-dot" />
+            即时检验
+          </div>
+          <h1>测验</h1>
+          <p>选择题与挖空题分开练习，可回看上一题；交卷前请确认所有题目。</p>
+        </div>
+        <div className="page-actions">
+          <div className="quiz-setup">
+            <span className="muted-text">题型</span>
+            <div className="segmented">
+              <button
+                type="button"
+                className={quizMode === "choice" ? "active" : ""}
+                disabled={phase === "playing"}
+                onClick={() => setQuizMode("choice")}
+              >
+                选择题
+              </button>
+              <button
+                type="button"
+                className={quizMode === "spelling" ? "active" : ""}
+                disabled={phase === "playing"}
+                onClick={() => setQuizMode("spelling")}
+              >
+                挖空题
+              </button>
+            </div>
+            <span className="muted-text">题量</span>
+            <div className="segmented">
+              {QUIZ_SIZES.map((size) => (
+                <button
+                  key={size}
+                  type="button"
+                  className={quizSize === size ? "active" : ""}
+                  disabled={phase === "playing"}
+                  onClick={() => setQuizSize(size)}
+                >
+                  {size}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="quiz-layout">
+        <div className="quiz-main">
+          {phase === "playing" && (
+            <div className="quiz-progress">
+              <div className="quiz-progress-top">
+                <span>
+                  第 <strong>{index + 1}</strong> / {questions.length} 题
+                </span>
+                <span>
+                  已答 {answeredCount} 题 · 答对 {correctCount} 题
+                </span>
+              </div>
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${questions.length > 0 ? (answeredCount / questions.length) * 100 : 0}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="panel quiz-card">
+            {phase === "idle" ? renderSetup() : renderPlaying()}
+          </div>
+        </div>
+
+        {renderSide(phase === "playing" ? "进行中" : "未开始")}
+      </div>
+    </section>
   );
 }

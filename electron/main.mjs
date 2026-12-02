@@ -1,6 +1,6 @@
 // AsyWL（AsyWordLearning）· 忆廿 — Electron 主进程
 // 启动内置的 Express 服务（前端静态文件 + API），再用窗口加载本地地址。
-import { app, BrowserWindow, Menu, dialog, shell } from 'electron';
+import { app, BrowserWindow, Menu, dialog, shell, session } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -189,6 +189,14 @@ app.on('second-instance', () => {
 
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
+
+  // 跟读录音：显式允许页面使用麦克风（media 权限）。
+  // Windows 上还需用户在「设置 → 隐私和安全性 → 麦克风」中允许桌面应用访问麦克风。
+  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    callback(permission === 'media');
+  });
+  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => permission === 'media');
+
   try {
     await startServer();
     createWindow();

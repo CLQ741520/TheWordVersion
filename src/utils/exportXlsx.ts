@@ -1,7 +1,7 @@
 import * as XLSX from "xlsx-js-style";
 import type { WordInfo } from "@/services/wordInfoService";
 import type { RecognitionWordItem } from "@/types/recognition";
-import type { WordbookItem } from "@/types/study";
+import type { ActivityResponse, StatsResponse, WordbookItem } from "@/types/study";
 import { saveWorkbook } from "@/utils/saveFile";
 
 export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
@@ -362,6 +362,112 @@ export async function exportClozeToXlsx(items: WordbookItem[]): Promise<void> {
     "答案"
   );
   await saveWorkbook(workbook, `挖空练习_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+/** 导出学习统计报告：概览、每日学习、易错词、最近活动 */
+export async function exportStatsReportToXlsx(
+  stats: StatsResponse,
+  activity: ActivityResponse,
+  dailyGoal: number
+): Promise<void> {
+  const percent = (value: number) => `${Math.round(value * 100)}%`;
+  const summaryRows: (string | number)[][] = [
+    ["总词汇量", stats.wordbookTotal],
+    ["已掌握", stats.masteredCount],
+    ["学习中", stats.learningCount],
+    ["待复习", stats.dueCount],
+    ["掌握率", percent(stats.masteryRate)],
+    ["今日学习", stats.todayStudied],
+    ["今日目标", dailyGoal],
+    ["今日新收录", stats.todayAdded],
+    ["累计收录", stats.totalAdded],
+    ["累计练习", stats.practiceTotal],
+    ["答题正确率", percent(stats.accuracy)],
+    ["当前连续学习（天）", stats.streakDays],
+    ["近两年最佳连续（天）", activity.longestStreak],
+    ["统计范围开始", activity.days[0]?.date ?? ""],
+    ["统计范围结束", activity.days[activity.days.length - 1]?.date ?? ""],
+  ];
+  const dailyRows = activity.days.map((day) => [day.date, day.count, day.added ?? 0]);
+  const wrongRows = stats.topWrongWords.map((item) => [
+    item.word,
+    item.phonetic,
+    item.translation,
+    item.wrong_count,
+  ]);
+  const recentRows = stats.recentRecords.map((record) => [
+    record.word,
+    record.action,
+    record.quality ?? "",
+    record.created_at,
+  ]);
+
+  const border = {
+    top: { style: "thin" },
+    bottom: { style: "thin" },
+    left: { style: "thin" },
+    right: { style: "thin" },
+  } as const;
+
+  const buildSheet = (
+    header: string[],
+    data: (string | number)[][],
+    widths: number[],
+    chineseCols: number[]
+  ) => {
+    const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
+    const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1");
+    for (let row = range.s.r; row <= range.e.r; row++) {
+      for (let col = range.s.c; col <= range.e.c; col++) {
+        const address = XLSX.utils.encode_cell({ r: row, c: col });
+        const cell = worksheet[address];
+        if (!cell) continue;
+        if (row === 0) {
+          cell.s = {
+            font: { name: "SimSun", sz: 14, bold: true },
+            alignment: { horizontal: "center", vertical: "center" },
+            fill: { fgColor: { rgb: "E0E0E0" } },
+            border,
+          };
+        } else {
+          cell.s = {
+            font: {
+              name: chineseCols.includes(col) ? "SimSun" : "Times New Roman",
+              sz: 14,
+            },
+            alignment: { horizontal: "left", vertical: "center", wrapText: true },
+            border,
+          };
+        }
+      }
+    }
+    worksheet["!cols"] = widths.map((wch) => ({ wch }));
+    return worksheet;
+  };
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    workbook,
+    buildSheet(["指标", "数值"], summaryRows, [24, 20], [0, 1]),
+    "学习概览"
+  );
+  XLSX.utils.book_append_sheet(
+    workbook,
+    buildSheet(["日期", "复习/测验单词数", "新增收录数"], dailyRows, [14, 18, 14], []),
+    "每日学习"
+  );
+  XLSX.utils.book_append_sheet(
+    workbook,
+    buildSheet(["单词", "音标", "中译", "错误次数"], wrongRows, [20, 18, 36, 12], [2]),
+    "易错词"
+  );
+  XLSX.utils.book_append_sheet(
+    workbook,
+    buildSheet(["单词", "动作", "评分", "时间"], recentRows, [20, 16, 8, 20], []),
+    "最近活动"
+  );
+
+  await saveWorkbook(workbook, `学习报告_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 function calculateWidth(value: string | number): number {

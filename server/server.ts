@@ -1310,14 +1310,32 @@ app.post('/api/recognition', async (req, res) => {
 
 // ── 识别历史 ──
 
+// 识别历史的搜索与时间范围条件（列表和导出共用）
+function recognitionWhere(req: express.Request, cid: string): { where: string; params: string[] } {
+  const q = String(req.query.q ?? '').trim();
+  const range = String(req.query.range ?? 'all');
+  const conditions = ['r.owner = ?'];
+  const params: string[] = [cid];
+  if (q) {
+    conditions.push('r.image_name LIKE ?');
+    params.push(`%${q}%`);
+  }
+  if (range === 'today') {
+    conditions.push("date(r.created_at) = date('now', 'localtime')");
+  } else if (range === 'week') {
+    conditions.push("date(r.created_at) >= date('now', 'localtime', '-6 days')");
+  } else if (range === 'month') {
+    conditions.push("date(r.created_at) >= date('now', 'localtime', '-29 days')");
+  }
+  return { where: `WHERE ${conditions.join(' AND ')}`, params };
+}
+
 app.get('/api/recognition', (req, res) => {
   try {
     const page = parsePositiveInt(req.query.page, 1, 10000);
     const pageSize = parsePositiveInt(req.query.pageSize, 20, 100);
     const cid = clientIdOf(res);
-    const q = String(req.query.q ?? '').trim();
-    const whereClause = q ? 'WHERE r.owner = ? AND r.image_name LIKE ?' : 'WHERE r.owner = ?';
-    const filterParams = q ? [cid, `%${q}%`] : [cid];
+    const { where: whereClause, params: filterParams } = recognitionWhere(req, cid);
 
     const total =
       dbQueryAll(`SELECT COUNT(*) AS c FROM recognition_record r ${whereClause}`, filterParams)[0]
@@ -1344,9 +1362,7 @@ app.get('/api/recognition', (req, res) => {
 app.get('/api/recognition/words', (req, res) => {
   try {
     const cid = clientIdOf(res);
-    const q = String(req.query.q ?? '').trim();
-    const whereClause = q ? 'WHERE r.owner = ? AND r.image_name LIKE ?' : 'WHERE r.owner = ?';
-    const filterParams = q ? [cid, `%${q}%`] : [cid];
+    const { where: whereClause, params: filterParams } = recognitionWhere(req, cid);
 
     const records = dbQueryAll(
       `SELECT r.id, r.image_name, r.created_at, r.recognized_words
@@ -2087,24 +2103,34 @@ app.get('/api/stats/activity', (req, res) => {
   try {
     const cid = clientIdOf(res);
     const days = parsePositiveInt(req.query.days, 365, 730);
+    // count：复习/测验去重单词数；added：当天新增收录数
     const rows = dbQueryAll(
-      `SELECT date(created_at) AS d, COUNT(DISTINCT word) AS c
+      `SELECT date(created_at) AS d,
+              COUNT(DISTINCT CASE WHEN action != 'add' THEN word END) AS c,
+              SUM(CASE WHEN action = 'add' THEN 1 ELSE 0 END) AS a
        FROM study_record
-       WHERE owner = ? AND action != 'add'
+       WHERE owner = ?
        GROUP BY d`,
       [cid]
     );
     const counts = new Map<string, number>(
       rows.map((r: any) => [String(r.d), Number(r.c) || 0])
     );
+    const addedCounts = new Map<string, number>(
+      rows.map((r: any) => [String(r.d), Number(r.a) || 0])
+    );
 
-    const result: { date: string; count: number }[] = [];
+    const result: { date: string; count: number; added: number }[] = [];
     const cursor = new Date();
     cursor.setHours(0, 0, 0, 0);
     cursor.setDate(cursor.getDate() - (days - 1));
     for (let i = 0; i < days; i++) {
       const key = formatLocalDateOnly(cursor);
-      result.push({ date: key, count: counts.get(key) ?? 0 });
+      result.push({
+        date: key,
+        count: counts.get(key) ?? 0,
+        added: addedCounts.get(key) ?? 0,
+      });
       cursor.setDate(cursor.getDate() + 1);
     }
 
