@@ -36,7 +36,7 @@ node serve.mjs
 
 ### 单词识别
 
-- 支持拖拽或选择图片（JPG / PNG / BMP / WebP），单张 ≤ 3MB（按模型识别上限设置）
+- 支持拖拽或选择图片（JPG / PNG / BMP / WebP），单张 ≤ 3MB（百度 OCR Base64 上限）
 - 支持拖拽或选择 Word / Excel / PDF / TXT / MD 文档，单个 ≤ 30MB
 - 超限或不支持的文件会直接提示，不会进入识别流程
 - 也支持从剪贴板粘贴截图；模拟 1.5 秒识别并生成结果
