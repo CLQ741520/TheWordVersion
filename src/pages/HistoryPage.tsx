@@ -1,8 +1,18 @@
+import {
+  ChevronLeft,
+  ChevronRight,
+  FileDown,
+  History,
+  Loader2,
+  Plus,
+  Search,
+  Trash2,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { ChevronLeft, ChevronRight, History, Loader2, Plus, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ExportDialog } from "@/components/common/ExportDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -28,9 +38,12 @@ import {
   deleteRecognitionRecord,
   fetchRecognitionDetail,
   fetchRecognitionRecords,
+  fetchRecognitionWords,
 } from "@/services/recognitionService";
 import { addWordsToWordbook } from "@/services/wordbookService";
 import type { RecognitionDetail, RecognitionListItem } from "@/types/recognition";
+import { exportRecognitionToXlsx } from "@/utils/exportXlsx";
+import { isNativeApp } from "@/utils/saveFile";
 
 const PAGE_SIZE = 15;
 
@@ -48,6 +61,7 @@ export default function HistoryPage() {
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
 
   const [detailOpen, setDetailOpen] = useState(false);
@@ -57,6 +71,9 @@ export default function HistoryPage() {
 
   const [deleteTarget, setDeleteTarget] = useState<RecognitionListItem | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -74,10 +91,15 @@ export default function HistoryPage() {
         if (cancelled) return;
         setItems(res.items);
         setTotal(res.total);
+        setLoadError("");
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        toast.error(error instanceof Error ? error.message : "获取识别历史失败");
+        const message = error instanceof Error ? error.message : "获取识别历史失败";
+        setItems([]);
+        setTotal(0);
+        setLoadError(message);
+        toast.error(message);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -146,6 +168,30 @@ export default function HistoryPage() {
     }
   };
 
+  const handleExport = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const all = await fetchRecognitionWords({ q: debouncedQ });
+      if (all.length === 0) {
+        toast.error("没有可导出的识别单词");
+        setExportOpen(false);
+        return;
+      }
+      await exportRecognitionToXlsx(all);
+      toast.success(
+        isNativeApp()
+          ? `已生成 ${all.length} 个单词，请在系统面板中选择保存位置`
+          : `已导出 ${all.length} 个识别单词`
+      );
+      setExportOpen(false);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导出识别历史失败");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
@@ -154,15 +200,24 @@ export default function HistoryPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">识别历史</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            共 {total} 条识别记录，可回看每次识别出的单词。
+            共 {total} 条记录<span className="hidden sm:inline">，可回看每次识别出的单词</span>
           </p>
         </div>
-        <Button asChild variant="outline">
-          <Link to="/">
-            <Plus className="mr-2 h-4 w-4" />
-            去识别图片
-          </Link>
-        </Button>
+        <div className="flex flex-wrap justify-center gap-2">
+          <Button
+            onClick={() => setExportOpen(true)}
+            disabled={total === 0 || loading || exporting}
+          >
+            <FileDown className="mr-2 h-4 w-4" />
+            导出 Excel
+          </Button>
+          <Button asChild variant="outline">
+            <Link to="/">
+              <Plus className="mr-2 h-4 w-4" />
+              去识别图片
+            </Link>
+          </Button>
+        </div>
       </header>
 
       <Card>
@@ -177,7 +232,13 @@ export default function HistoryPage() {
             />
           </div>
 
-          <div className="mt-4 overflow-x-auto rounded-md border">
+          {loadError && (
+            <div className="mt-3 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+              {loadError}
+            </div>
+          )}
+
+          <div className="mt-4 hidden overflow-x-auto rounded-md border lg:block">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -227,6 +288,45 @@ export default function HistoryPage() {
                 ))}
               </TableBody>
             </Table>
+          </div>
+
+          <div className="mt-4 space-y-2 lg:hidden">
+            {items.map((item) => (
+              <div key={item.id} className="rounded-md border p-3">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="min-w-0 flex-1 break-all text-sm font-medium">
+                    {item.image_name || "-"}
+                  </p>
+                  <Badge variant={item.status === "success" ? "success" : "destructive"}>
+                    {item.status === "success" ? "成功" : "失败"}
+                  </Badge>
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <span>{formatSize(item.image_size)}</span>
+                  <span>{item.word_count} 个单词</span>
+                  <span>{item.created_at}</span>
+                </div>
+                <div className="mt-2.5 flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-1"
+                    onClick={() => void openDetail(item)}
+                  >
+                    查看单词
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="text-destructive hover:text-destructive"
+                    onClick={() => setDeleteTarget(item)}
+                    aria-label={`删除 ${item.image_name || "识别记录"}`}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </Button>
+                </div>
+              </div>
+            ))}
           </div>
 
           {loading && (
@@ -339,6 +439,20 @@ export default function HistoryPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ExportDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        title="导出识别单词"
+        description={
+          <>
+            将导出{debouncedQ ? `搜索「${debouncedQ}」匹配的` : "全部"}识别记录中识别到的单词，
+            每个单词附带音标、中译，以及来源文件与识别时间。
+          </>
+        }
+        busy={exporting}
+        onConfirm={() => void handleExport()}
+      />
 
       <Dialog
         open={deleteTarget !== null}

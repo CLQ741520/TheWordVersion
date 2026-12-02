@@ -1,8 +1,10 @@
-import type { WordInfo } from "@/services/wordInfoService";
-import type { WordbookItem } from "@/types/study";
 import * as XLSX from "xlsx-js-style";
+import type { WordInfo } from "@/services/wordInfoService";
+import type { RecognitionWordItem } from "@/types/recognition";
+import type { WordbookItem } from "@/types/study";
+import { saveWorkbook } from "@/utils/saveFile";
 
-export function exportWordInfoToXlsx(words: WordInfo[]): void {
+export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
   if (words.length === 0) return;
 
   const header = ["单词", "音标", "中译"];
@@ -121,11 +123,11 @@ export function exportWordInfoToXlsx(words: WordInfo[]): void {
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, "单词识别结果");
 
-  XLSX.writeFile(workbook, `单词识别结果_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  await saveWorkbook(workbook, `单词识别结果_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 /** 导出完整生词本（含复习进度） */
-export function exportWordbookToXlsx(items: WordbookItem[]): void {
+export async function exportWordbookToXlsx(items: WordbookItem[]): Promise<void> {
   if (items.length === 0) return;
 
   const header = ["单词", "音标", "中译", "学习状态", "复习次数", "答对", "答错", "下次复习", "收录时间"];
@@ -193,7 +195,73 @@ export function exportWordbookToXlsx(items: WordbookItem[]): void {
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, "我的生词本");
-  XLSX.writeFile(workbook, `生词本_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  await saveWorkbook(workbook, `生词本_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+/** 导出识别历史中的单词明细（单词 + 音标 + 中译） */
+export async function exportRecognitionToXlsx(items: RecognitionWordItem[]): Promise<void> {
+  if (items.length === 0) return;
+
+  const header = ["单词", "音标", "中译", "来源文件", "识别时间"];
+  const data = items.map((item) => [
+    item.word || "",
+    item.phonetic || "",
+    item.translation || "",
+    item.imageName || "",
+    item.createdAt || "",
+  ]);
+
+  const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
+  const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1:E1");
+
+  const border = {
+    top: { style: "thin" },
+    bottom: { style: "thin" },
+    left: { style: "thin" },
+    right: { style: "thin" },
+  } as const;
+
+  for (let row = range.s.r; row <= range.e.r; row++) {
+    for (let col = range.s.c; col <= range.e.c; col++) {
+      const address = XLSX.utils.encode_cell({ r: row, c: col });
+      const cell = worksheet[address];
+      if (!cell) continue;
+      if (row === 0) {
+        cell.s = {
+          font: { name: "SimSun", sz: 14, bold: true },
+          alignment: { horizontal: "center", vertical: "center" },
+          fill: { fgColor: { rgb: "E0E0E0" } },
+          border,
+        };
+      } else {
+        // 单词、音标、时间用 Times New Roman；中译、文件名用宋体
+        cell.s = {
+          font: { name: col === 0 || col === 1 || col === 4 ? "Times New Roman" : "SimSun", sz: 14 },
+          alignment: { horizontal: "left", vertical: "center", wrapText: true },
+          border,
+        };
+      }
+    }
+  }
+
+  const widths = [20, 18, 40, 30, 20];
+  worksheet["!cols"] = widths.map((wch) => ({ wch }));
+  const heights: number[] = [];
+  for (let row = range.s.r; row <= range.e.r; row++) {
+    let maxHeight = 24;
+    for (let col = range.s.c; col <= range.e.c; col++) {
+      const address = XLSX.utils.encode_cell({ r: row, c: col });
+      const value = worksheet[address]?.v ?? "";
+      const lines = Math.ceil(calculateWidth(value) / (widths[col] || 10));
+      maxHeight = Math.max(maxHeight, lines * 20 + 4);
+    }
+    heights.push(maxHeight);
+  }
+  worksheet["!rows"] = heights.map((h) => ({ hpx: h }));
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, "识别单词");
+  await saveWorkbook(workbook, `识别单词_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 /** 把单词挖空：保留每个字母序列的首字母，其余替换为下划线 */
@@ -205,7 +273,7 @@ export function maskWord(word: string): string {
 }
 
 /** 导出挖空练习：一个 sheet 给学生练习，一个 sheet 放答案 */
-export function exportClozeToXlsx(items: WordbookItem[]): void {
+export async function exportClozeToXlsx(items: WordbookItem[]): Promise<void> {
   if (items.length === 0) return;
 
   const border = {
@@ -293,7 +361,7 @@ export function exportClozeToXlsx(items: WordbookItem[]): void {
     buildSheet(answerHeader, answerData, [8, 18, 18, 32], [3]),
     "答案"
   );
-  XLSX.writeFile(workbook, `挖空练习_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  await saveWorkbook(workbook, `挖空练习_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 function calculateWidth(value: string | number): number {

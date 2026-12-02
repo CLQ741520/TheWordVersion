@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ExportDialog } from "@/components/common/ExportDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -28,6 +29,7 @@ import {
 import { fileToBase64, isImageFile, validateUploadFile } from "@/utils/fileToBase64";
 import { extractEnglishWords, type ExtractedWord } from "@/utils/extractWords";
 import { exportWordInfoToXlsx } from "@/utils/exportXlsx";
+import { isNativeApp } from "@/utils/saveFile";
 import { extractTextFromFile, recognizeImage } from "@/services/ocrService";
 import { fetchWordInfo, type WordInfo } from "@/services/wordInfoService";
 import { addWordsToWordbook, fetchWordbookWords } from "@/services/wordbookService";
@@ -48,6 +50,8 @@ export const WordOcrPage: React.FC = () => {
   const [existingWords, setExistingWords] = useState<Set<string>>(new Set());
   const [selectedWords, setSelectedWords] = useState<Set<string>>(new Set());
   const [isAdding, setIsAdding] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   useEffect(() => {
     fetchWordbookWords()
@@ -261,13 +265,26 @@ export const WordOcrPage: React.FC = () => {
     }
   }, [results, selectedWords]);
 
-  const handleExport = useCallback(() => {
+  const handleExport = useCallback(async () => {
     if (results.length === 0) {
       toast.error("暂无可导出的识别结果");
+      setExportOpen(false);
       return;
     }
-    exportWordInfoToXlsx(results);
-    toast.success("表格已导出");
+    setExporting(true);
+    try {
+      await exportWordInfoToXlsx(results);
+      toast.success(
+        isNativeApp()
+          ? `已生成 ${results.length} 个单词，请在系统面板中选择保存位置`
+          : `已导出 ${results.length} 个单词`
+      );
+      setExportOpen(false);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导出表格失败");
+    } finally {
+      setExporting(false);
+    }
   }, [results]);
 
   const hasResults = results.length > 0;
@@ -328,9 +345,12 @@ export const WordOcrPage: React.FC = () => {
               <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-muted">
                 <Upload className="h-5 w-5 text-muted-foreground" />
               </div>
-              <p className="mt-4 text-sm font-medium">拖拽图片或文档到此处，或点击选择文件</p>
+              <p className="mt-4 text-sm font-medium">
+                <span className="sm:hidden">点击选择图片或文档</span>
+                <span className="hidden sm:inline">拖拽图片或文档到此处，或点击选择文件</span>
+              </p>
               <p className="mt-1 text-xs text-muted-foreground">
-                图片：JPG/PNG/BMP/WebP，单张不超过 10MB；文档：Excel（xlsx/xls/csv）、Word（docx）、PDF、TXT，单个不超过 30MB
+                图片：JPG/PNG/BMP/WebP，单张不超过 3MB；文档：Excel（xlsx/xls/csv）、Word（docx）、PDF、TXT，单个不超过 30MB
               </p>
             </div>
 
@@ -360,7 +380,7 @@ export const WordOcrPage: React.FC = () => {
                       variant="destructive"
                       size="icon"
                       onClick={() => removeFile(item.id)}
-                      className="absolute right-2 top-2 h-7 w-7 rounded-full opacity-0 transition-opacity group-hover:opacity-100"
+                      className="absolute right-2 top-2 h-7 w-7 rounded-full opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100"
                       aria-label="删除图片"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -401,8 +421,8 @@ export const WordOcrPage: React.FC = () => {
 
               <Button
                 variant="secondary"
-                onClick={handleExport}
-                disabled={!hasResults || isRecognizing}
+                onClick={() => setExportOpen(true)}
+                disabled={!hasResults || isRecognizing || exporting}
                 className="w-full md:w-auto"
               >
                 <FileDown className="mr-2 h-4 w-4" />
@@ -421,7 +441,7 @@ export const WordOcrPage: React.FC = () => {
               </p>
             </div>
             <Card className="border border-border bg-card overflow-hidden">
-              <div className="w-full overflow-x-auto">
+              <div className="hidden w-full overflow-x-auto lg:block">
                 <Table>
                   <TableHeader>
                     <TableRow>
@@ -442,6 +462,40 @@ export const WordOcrPage: React.FC = () => {
                   <TableBody>{tableRows}</TableBody>
                 </Table>
               </div>
+
+              <div className="divide-y lg:hidden">
+                {results.map((item, index) => {
+                  const isExisting = existingWords.has(item.word.toLowerCase());
+                  return (
+                    <div key={`${item.word}-${index}`} className="flex items-start gap-3 p-3">
+                      <Checkbox
+                        checked={isExisting || selectedWords.has(item.word)}
+                        disabled={isExisting}
+                        onCheckedChange={(checked) =>
+                          toggleSelectWord(item.word, checked === true)
+                        }
+                        aria-label={`选择 ${item.word}`}
+                        className="mt-1"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="truncate text-sm font-medium">{item.word}</p>
+                          <Badge
+                            variant={isExisting ? "success" : "outline"}
+                            className="shrink-0"
+                          >
+                            {isExisting ? "已收录" : "待收录"}
+                          </Badge>
+                        </div>
+                        <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                          {item.phonetic || "-"}
+                        </p>
+                        <p className="mt-1 line-clamp-2 text-sm">{item.translation || "-"}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </Card>
           </section>
         )}
@@ -453,6 +507,17 @@ export const WordOcrPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      <ExportDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        title="导出单词表格"
+        description={
+          <>将导出当前识别结果中的 {results.length} 个单词，包含单词、音标与中译。</>
+        }
+        busy={exporting}
+        onConfirm={() => void handleExport()}
+      />
     </div>
   );
 };

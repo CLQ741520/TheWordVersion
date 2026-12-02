@@ -33,7 +33,7 @@ export function MonthHeatmap({ year, days }: MonthHeatmapProps) {
       {months.map((item) => (
         <div
           key={item.month}
-          title={`${year} 年 ${item.month} 月：${item.count} 词次`}
+          title={`${year} 年 ${item.month} 月：${item.count} 词次，活跃 ${item.activeDays} 天`}
           className={cn(
             "rounded-md px-2 py-3 text-center",
             levelClass(item.count, maxCount)
@@ -41,7 +41,6 @@ export function MonthHeatmap({ year, days }: MonthHeatmapProps) {
         >
           <div className="text-xs font-medium">{item.month} 月</div>
           <div className="mt-1 text-base font-semibold">{item.count}</div>
-          <div className="text-xs opacity-80">{item.activeDays} 天</div>
         </div>
       ))}
     </div>

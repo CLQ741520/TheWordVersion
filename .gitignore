@@ -44,3 +44,14 @@ release
 electron-dist
 build/env
 
+
+# 本地构建配置（含服务器地址），不公开提交
+.env.android
+!.env.android.example
+
+# 旧文件备份
+server.ts.bak-*
+*.bak-ocr-fix
+
+# Android 签名密钥，禁止提交
+keystore/

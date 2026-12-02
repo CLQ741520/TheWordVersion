@@ -1,5 +1,7 @@
 import axios from 'axios';
 
+import { API_BASE } from '@/services/config';
+
 export interface WordInfo {
   id?: number;
   word: string;
@@ -7,8 +9,6 @@ export interface WordInfo {
   translation: string;
   created_at?: Date;
 }
-
-const API_BASE = '/api';
 
 export async function fetchWordInfo(words: string[]): Promise<WordInfo[]> {
   if (words.length === 0) return [];

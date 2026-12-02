@@ -20,12 +20,58 @@ const PORT = process.env.PORT || 3001;
 const HOST = process.env.HOST || '0.0.0.0';
 
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+
+// ── 设备标识中间件 ──
+// 用户数据接口必须携带合法的 X-Client-Id；无状态/共享接口豁免。
+const CLIENT_ID_EXEMPT = new Set([
+  '/api/health',
+  '/api/time',
+  '/api/words',
+  '/api/ocr',
+  '/api/extract-text',
+]);
+
+app.use((req, res, next) => {
+  if (!req.path.startsWith('/api/')) return next();
+  if (req.method === 'OPTIONS') return next();
+
+  const pathname = req.path.replace(/\/+$/, '') || '/';
+  if (CLIENT_ID_EXEMPT.has(pathname)) return next();
+
+  const raw = req.get(CLIENT_ID_HEADER);
+  if (typeof raw !== 'string' || !CLIENT_ID_PATTERN.test(raw)) {
+    return res.status(400).json({
+      error: '缺少或非法的设备标识（X-Client-Id）',
+      code: 'CLIENT_ID_REQUIRED',
+    });
+  }
+  res.locals.clientId = raw;
+  next();
+});
+
+// 按路由限制请求体：OCR 单张图片 base64 约 4–6MB，文档最大 30MB（base64 约 40MB），
+// 其余业务接口 1MB 足够。避免小请求也按 50MB 申请内存，降低低内存服务器的 OOM 风险。
+app.use('/api/ocr', express.json({ limit: '6mb' }));
+app.use('/api/extract-text', express.json({ limit: '45mb' }));
+app.use(express.json({ limit: '1mb' }));
+
+/** 取当前请求的设备标识（中间件已校验） */
+function clientIdOf(res: express.Response): string {
+  return String(res.locals.clientId ?? '');
+}
 
 // ── SQLite 初始化 ──
 // 可通过环境变量 SQLITE_DB_PATH 自定义数据库路径（如持久化卷挂载路径）
 const DB_PATH = process.env.SQLITE_DB_PATH || path.resolve(__dirname, '../data/word_app.db');
 let db: any = null;
+
+// ── 设备级数据隔离 ──
+// 客户端通过 X-Client-Id 头声明设备身份，用户数据表的 owner 列按它分区。
+// 旧数据统一归属 __legacy__；部署时可用 LEGACY_OWNER_TARGET 指定归属设备。
+const SCHEMA_VERSION = 1;
+const LEGACY_OWNER = '__legacy__';
+const CLIENT_ID_HEADER = 'X-Client-Id';
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 
 async function initDatabase() {
   const SQL = await initSqlJs();
@@ -36,8 +82,9 @@ async function initDatabase() {
     fs.mkdirSync(dataDir, { recursive: true });
   }
 
-  // 如果已有数据库文件，加载它
-  if (fs.existsSync(DB_PATH)) {
+  // 如果已有数据库文件，加载它；旧库升级前需要备份
+  const existedOnDisk = fs.existsSync(DB_PATH);
+  if (existedOnDisk) {
     const buffer = fs.readFileSync(DB_PATH);
     db = new SQL.Database(buffer);
   } else {
@@ -58,6 +105,7 @@ async function initDatabase() {
   db.run(`
     CREATE TABLE IF NOT EXISTS recognition_record (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner TEXT NOT NULL DEFAULT '__legacy__',
       image_name TEXT NOT NULL,
       image_size INTEGER DEFAULT 0,
       recognized_words TEXT,
@@ -77,7 +125,8 @@ async function initDatabase() {
   db.run(`
     CREATE TABLE IF NOT EXISTS wordbook (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      word TEXT NOT NULL UNIQUE,
+      owner TEXT NOT NULL DEFAULT '__legacy__',
+      word TEXT NOT NULL,
       phonetic TEXT DEFAULT '',
       translation TEXT DEFAULT '',
       source TEXT DEFAULT 'manual',
@@ -91,21 +140,23 @@ async function initDatabase() {
       correct_count INTEGER DEFAULT 0,
       wrong_count INTEGER DEFAULT 0,
       created_at TEXT DEFAULT (datetime('now', 'localtime')),
-      updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+      updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+      UNIQUE(owner, word)
     )
   `);
   db.run(`
     CREATE TABLE IF NOT EXISTS study_record (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner TEXT NOT NULL DEFAULT '__legacy__',
       word TEXT NOT NULL,
       action TEXT NOT NULL,
       quality INTEGER,
       created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
   `);
-  db.run('CREATE INDEX IF NOT EXISTS idx_wordbook_due ON wordbook(due_at)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_study_record_created ON study_record(created_at)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_study_record_word ON study_record(word)');
+  // 旧库升级：加 owner 列、重建 wordbook 唯一约束；新库只补版本号
+  migrateOwnerSchema(existedOnDisk);
+  ensureIndexes();
 
   saveDatabase();
   console.log(`SQLite 数据库已就绪: ${DB_PATH}`);
@@ -156,6 +207,136 @@ function dbRunBatch(statements: { sql: string; params: any[] }[]) {
     throw error;
   }
   saveDatabase();
+}
+
+// ── 数据库迁移：为既有库补充 owner 列 ──
+
+function readUserVersion(): number {
+  const result = db.exec('PRAGMA user_version');
+  return Number(result[0]?.values?.[0]?.[0] ?? 0);
+}
+
+function tableHasColumn(table: string, column: string): boolean {
+  return dbQueryAll(`PRAGMA table_info(${table})`).some((row: any) => String(row.name) === column);
+}
+
+/** wordbook 的唯一约束是否为 (owner, word) */
+function hasOwnerWordUnique(): boolean {
+  const indexes = dbQueryAll('PRAGMA index_list(wordbook)');
+  return indexes.some((idx: any) => {
+    if (Number(idx.unique) !== 1) return false;
+    const cols = dbQueryAll(`PRAGMA index_info(${idx.name})`).map((c: any) => String(c.name));
+    return cols.length === 2 && cols[0] === 'owner' && cols[1] === 'word';
+  });
+}
+
+function legacyOwnerTarget(): string {
+  const raw = process.env.LEGACY_OWNER_TARGET;
+  if (typeof raw === 'string' && CLIENT_ID_PATTERN.test(raw)) return raw;
+  if (raw) console.warn(`LEGACY_OWNER_TARGET 非法，已忽略：${raw}`);
+  return LEGACY_OWNER;
+}
+
+function migrateOwnerSchema(existedOnDisk: boolean) {
+  if (readUserVersion() >= SCHEMA_VERSION) return;
+
+  const target = legacyOwnerTarget();
+
+  // 旧库升级前先备份；新库没有可备份的数据
+  if (existedOnDisk) {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const stamp =
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+      `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const backupPath = `${DB_PATH}.bak-before-owner-${stamp}`;
+    fs.copyFileSync(DB_PATH, backupPath);
+    console.log(`迁移前已备份数据库: ${backupPath}`);
+  }
+
+  const statements: { sql: string; params: any[] }[] = [];
+
+  // wordbook 需要把 UNIQUE(word) 改成 UNIQUE(owner, word)，只能重建表
+  if (!tableHasColumn('wordbook', 'owner') || !hasOwnerWordUnique()) {
+    statements.push({ sql: 'DROP TABLE IF EXISTS wordbook_owner_migrate', params: [] });
+    statements.push({
+      sql: `CREATE TABLE wordbook_owner_migrate (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              owner TEXT NOT NULL DEFAULT '__legacy__',
+              word TEXT NOT NULL,
+              phonetic TEXT DEFAULT '',
+              translation TEXT DEFAULT '',
+              source TEXT DEFAULT 'manual',
+              status TEXT DEFAULT 'learning',
+              repetitions INTEGER DEFAULT 0,
+              ease REAL DEFAULT 2.5,
+              interval_days INTEGER DEFAULT 0,
+              due_at TEXT DEFAULT (datetime('now', 'localtime')),
+              last_review_at TEXT,
+              review_count INTEGER DEFAULT 0,
+              correct_count INTEGER DEFAULT 0,
+              wrong_count INTEGER DEFAULT 0,
+              created_at TEXT DEFAULT (datetime('now', 'localtime')),
+              updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+              UNIQUE(owner, word)
+            )`,
+      params: [],
+    });
+    statements.push({
+      sql: `INSERT INTO wordbook_owner_migrate
+              (id, owner, word, phonetic, translation, source, status, repetitions, ease,
+               interval_days, due_at, last_review_at, review_count, correct_count, wrong_count,
+               created_at, updated_at)
+            SELECT id, ?, word, phonetic, translation, source, status, repetitions, ease,
+                   interval_days, due_at, last_review_at, review_count, correct_count, wrong_count,
+                   created_at, updated_at
+            FROM wordbook`,
+      params: [target],
+    });
+    statements.push({ sql: 'DROP TABLE wordbook', params: [] });
+    statements.push({ sql: 'ALTER TABLE wordbook_owner_migrate RENAME TO wordbook', params: [] });
+  }
+
+  if (!tableHasColumn('study_record', 'owner')) {
+    statements.push({
+      sql: `ALTER TABLE study_record ADD COLUMN owner TEXT NOT NULL DEFAULT '${LEGACY_OWNER}'`,
+      params: [],
+    });
+  }
+  if (!tableHasColumn('recognition_record', 'owner')) {
+    statements.push({
+      sql: `ALTER TABLE recognition_record ADD COLUMN owner TEXT NOT NULL DEFAULT '${LEGACY_OWNER}'`,
+      params: [],
+    });
+  }
+
+  if (target !== LEGACY_OWNER) {
+    statements.push({
+      sql: 'UPDATE study_record SET owner = ? WHERE owner = ?',
+      params: [target, LEGACY_OWNER],
+    });
+    statements.push({
+      sql: 'UPDATE recognition_record SET owner = ? WHERE owner = ?',
+      params: [target, LEGACY_OWNER],
+    });
+  }
+
+  statements.push({ sql: `PRAGMA user_version = ${SCHEMA_VERSION}`, params: [] });
+
+  dbRunBatch(statements);
+  console.log(`数据库已迁移到 schema v${SCHEMA_VERSION}（旧数据归属: ${target}）`);
+}
+
+function ensureIndexes() {
+  dbRunBatch(
+    [
+      'CREATE INDEX IF NOT EXISTS idx_wordbook_owner_due ON wordbook(owner, due_at)',
+      'CREATE INDEX IF NOT EXISTS idx_wordbook_owner_created ON wordbook(owner, created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_study_record_owner_created ON study_record(owner, created_at)',
+      'CREATE INDEX IF NOT EXISTS idx_recognition_owner_id ON recognition_record(owner, id DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_word_recognition_record_id ON word_recognition(record_id)',
+    ].map((sql) => ({ sql, params: [] as any[] }))
+  );
 }
 
 /** 本地时间格式，与 SQLite datetime('now','localtime') 保持一致 */
@@ -330,11 +511,23 @@ async function getBaiduAccessToken(): Promise<string> {
 }
 
 app.post('/api/ocr', async (req, res) => {
+  const startedAt = Date.now();
+  const clientId = String(req.get('X-Client-Id') ?? '-');
   try {
-    const { imageBase64 } = req.body;
-    
-    if (!imageBase64) {
+    const { imageBase64 } = req.body ?? {};
+
+    if (typeof imageBase64 !== 'string' || !imageBase64) {
+      console.warn(`[OCR] 缺少图片数据 client=${clientId}`);
       return res.status(400).json({ error: '缺少图片数据' });
+    }
+
+    const sizeBytes = Buffer.byteLength(imageBase64, 'utf8');
+    if (sizeBytes > 4 * 1024 * 1024) {
+      console.warn(`[OCR] 图片超限 client=${clientId} base64_bytes=${sizeBytes} limit=4194304`);
+      return res.status(400).json({
+        error: `图片过大（Base64 约 ${(sizeBytes / 1024 / 1024).toFixed(1)}MB，百度限制 4MB），请压缩或降低分辨率后重试`,
+        code: 'IMAGE_TOO_LARGE',
+      });
     }
 
     const accessToken = await getBaiduAccessToken();
@@ -352,18 +545,28 @@ app.post('/api/ocr', async (req, res) => {
         params: {
           access_token: accessToken,
         },
+        timeout: 30000,
       }
     );
 
     const data = response.data;
 
     if (data.error_code) {
-      return res.status(400).json({ error: `OCR 识别出错（${data.error_code}）：${data.error_msg}` });
+      console.warn(
+        `[OCR] 百度返回错误 client=${clientId} base64_bytes=${sizeBytes} error_code=${data.error_code} error_msg=${data.error_msg} elapsed=${Date.now() - startedAt}ms`
+      );
+      return res.status(400).json({
+        error: `OCR 识别出错（${data.error_code}）：${data.error_msg}`,
+        code: `BAIDU_${data.error_code}`,
+      });
     }
 
+    console.log(
+      `[OCR] 成功 client=${clientId} base64_bytes=${sizeBytes} words=${data.words_result_num ?? 0} elapsed=${Date.now() - startedAt}ms`
+    );
     res.json(data);
   } catch (error) {
-    console.error('OCR Error:', error);
+    console.error(`[OCR] 调用失败 client=${clientId} elapsed=${Date.now() - startedAt}ms`, error);
     const message = error instanceof Error ? error.message : 'OCR识别失败';
     res.status(500).json({ error: message });
   }
@@ -1076,9 +1279,17 @@ app.post('/api/recognition', async (req, res) => {
     const { imageName, imageSize, status, errorMessage } = req.body;
     const words = Array.isArray(req.body?.words) ? req.body.words : [];
 
+    const cid = clientIdOf(res);
     const recordId = dbRun(
-      'INSERT INTO recognition_record (image_name, image_size, recognized_words, status, error_message) VALUES (?, ?, ?, ?, ?)',
-      [imageName || '', imageSize || 0, JSON.stringify(words), status || 'success', errorMessage || '']
+      'INSERT INTO recognition_record (owner, image_name, image_size, recognized_words, status, error_message) VALUES (?, ?, ?, ?, ?, ?)',
+      [
+        cid,
+        imageName || '',
+        imageSize || 0,
+        JSON.stringify(words),
+        status || 'success',
+        errorMessage || '',
+      ]
     );
 
     if (words.length > 0) {
@@ -1103,9 +1314,10 @@ app.get('/api/recognition', (req, res) => {
   try {
     const page = parsePositiveInt(req.query.page, 1, 10000);
     const pageSize = parsePositiveInt(req.query.pageSize, 20, 100);
+    const cid = clientIdOf(res);
     const q = String(req.query.q ?? '').trim();
-    const whereClause = q ? 'WHERE r.image_name LIKE ?' : '';
-    const filterParams = q ? [`%${q}%`] : [];
+    const whereClause = q ? 'WHERE r.owner = ? AND r.image_name LIKE ?' : 'WHERE r.owner = ?';
+    const filterParams = q ? [cid, `%${q}%`] : [cid];
 
     const total =
       dbQueryAll(`SELECT COUNT(*) AS c FROM recognition_record r ${whereClause}`, filterParams)[0]
@@ -1128,12 +1340,101 @@ app.get('/api/recognition', (req, res) => {
   }
 });
 
+// 识别历史单词明细（导出 Excel 用：单词 + 音标 + 中译）
+app.get('/api/recognition/words', (req, res) => {
+  try {
+    const cid = clientIdOf(res);
+    const q = String(req.query.q ?? '').trim();
+    const whereClause = q ? 'WHERE r.owner = ? AND r.image_name LIKE ?' : 'WHERE r.owner = ?';
+    const filterParams = q ? [cid, `%${q}%`] : [cid];
+
+    const records = dbQueryAll(
+      `SELECT r.id, r.image_name, r.created_at, r.recognized_words
+       FROM recognition_record r
+       ${whereClause}
+       ORDER BY r.id DESC`,
+      filterParams
+    );
+
+    const wordsByRecord = new Map<number, string[]>();
+    const wordRows = dbQueryAll(
+      `SELECT wr.record_id, wr.word
+       FROM word_recognition wr
+       JOIN recognition_record r ON r.id = wr.record_id
+       ${whereClause}
+       ORDER BY wr.id`,
+      filterParams
+    );
+    for (const row of wordRows) {
+      const recordId = Number(row.record_id);
+      const list = wordsByRecord.get(recordId) ?? [];
+      list.push(String(row.word));
+      wordsByRecord.set(recordId, list);
+    }
+
+    // word_info 以全小写存储，按小写建索引；缺缓存时留空，不触发联网查词
+    const infoMap = new Map<string, { phonetic: string; translation: string }>();
+    for (const row of dbQueryAll('SELECT word, phonetic, translation FROM word_info')) {
+      infoMap.set(String(row.word).toLowerCase(), {
+        phonetic: row.phonetic || '',
+        translation: row.translation || '',
+      });
+    }
+
+    const items: {
+      recordId: number;
+      imageName: string;
+      createdAt: string;
+      word: string;
+      phonetic: string;
+      translation: string;
+    }[] = [];
+
+    for (const record of records) {
+      let words = wordsByRecord.get(Number(record.id)) ?? [];
+      // 旧记录可能只有 recognized_words JSON
+      if (words.length === 0) {
+        try {
+          const parsed = JSON.parse(record.recognized_words || '[]');
+          if (Array.isArray(parsed)) {
+            words = parsed.filter((word: unknown): word is string => typeof word === 'string');
+          }
+        } catch {
+          words = [];
+        }
+      }
+
+      for (const word of words) {
+        const info = infoMap.get(word.toLowerCase());
+        const translation = info?.translation || '';
+        items.push({
+          recordId: Number(record.id),
+          imageName: String(record.image_name || ''),
+          createdAt: String(record.created_at || ''),
+          word,
+          phonetic: normalizePhonetic(info?.phonetic || '') || info?.phonetic || '',
+          translation: simplifyTranslation(translation) || translation,
+        });
+      }
+    }
+
+    res.json({ items, total: items.length });
+  } catch (error) {
+    console.error('Error fetching recognition words:', error);
+    res.status(500).json({ error: '获取识别单词失败' });
+  }
+});
+
 app.get('/api/recognition/:id', (req, res) => {
   try {
     const id = Number.parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
 
-    const record = dbQueryAll('SELECT * FROM recognition_record WHERE id = ?', [id])[0];
+    const cid = clientIdOf(res);
+    const record = dbQueryAll(
+      'SELECT * FROM recognition_record WHERE id = ? AND owner = ?',
+      [id, cid]
+    )[0];
     if (!record) return res.status(404).json({ error: '识别记录不存在' });
 
     let words: string[] = dbQueryAll(
@@ -1155,8 +1456,8 @@ app.get('/api/recognition/:id', (req, res) => {
     const inWordbook = new Set<string>(
       words.length > 0
         ? dbQueryAll(
-            `SELECT word FROM wordbook WHERE word IN (${words.map(() => '?').join(',')})`,
-            words
+            `SELECT word FROM wordbook WHERE owner = ? AND word IN (${words.map(() => '?').join(',')})`,
+            [cid, ...words]
           ).map((row: any) => String(row.word))
         : []
     );
@@ -1181,13 +1482,17 @@ app.delete('/api/recognition/:id', (req, res) => {
     const id = Number.parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
 
-    const record = dbQueryAll('SELECT id FROM recognition_record WHERE id = ?', [id])[0];
+    const cid = clientIdOf(res);
+    const record = dbQueryAll(
+      'SELECT id FROM recognition_record WHERE id = ? AND owner = ?',
+      [id, cid]
+    )[0];
     if (!record) return res.status(404).json({ error: '识别记录不存在' });
 
     // 记录与关联单词一起删除，避免留下孤儿数据
     dbRunBatch([
       { sql: 'DELETE FROM word_recognition WHERE record_id = ?', params: [id] },
-      { sql: 'DELETE FROM recognition_record WHERE id = ?', params: [id] },
+      { sql: 'DELETE FROM recognition_record WHERE id = ? AND owner = ?', params: [id, cid] },
     ]);
 
     res.json({ success: true });
@@ -1202,7 +1507,7 @@ app.delete('/api/recognition/:id', (req, res) => {
 /** 生词本全部单词（用于识别结果标记「已收录」） */
 app.get('/api/wordbook/words', (_req, res) => {
   try {
-    const rows = dbQueryAll('SELECT word FROM wordbook');
+    const rows = dbQueryAll('SELECT word FROM wordbook WHERE owner = ?', [clientIdOf(res)]);
     res.json(rows.map((r: any) => r.word));
   } catch (error) {
     console.error('Error listing wordbook words:', error);
@@ -1217,8 +1522,8 @@ app.get('/api/wordbook', (req, res) => {
     const q = String(req.query.q ?? '').trim();
     const status = String(req.query.status ?? '').trim();
 
-    const where: string[] = [];
-    const params: any[] = [];
+    const where: string[] = ['owner = ?'];
+    const params: any[] = [clientIdOf(res)];
     if (q) {
       where.push('(word LIKE ? OR translation LIKE ?)');
       params.push(`%${q}%`, `%${q}%`);
@@ -1285,10 +1590,11 @@ app.post('/api/wordbook', async (req, res) => {
       return res.status(400).json({ error: '没有可收录的单词' });
     }
 
+    const cid = clientIdOf(res);
     const existingRows = normalized.length > 0
       ? dbQueryAll(
-          `SELECT word FROM wordbook WHERE word IN (${normalized.map(() => '?').join(',')})`,
-          normalized.map((n) => n.word)
+          `SELECT word FROM wordbook WHERE owner = ? AND word IN (${normalized.map(() => '?').join(',')})`,
+          [cid, ...normalized.map((n) => n.word)]
         )
       : [];
     const existing = new Set(existingRows.map((r: any) => r.word));
@@ -1308,14 +1614,14 @@ app.post('/api/wordbook', async (req, res) => {
     const statements: { sql: string; params: any[] }[] = [];
     for (const item of resolved) {
       statements.push({
-        sql: `INSERT INTO wordbook (word, phonetic, translation, source, due_at)
-              VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
-              ON CONFLICT(word) DO NOTHING`,
-        params: [item.word, item.phonetic, item.translation, item.source],
+        sql: `INSERT INTO wordbook (owner, word, phonetic, translation, source, due_at)
+              VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
+              ON CONFLICT(owner, word) DO NOTHING`,
+        params: [cid, item.word, item.phonetic, item.translation, item.source],
       });
       statements.push({
-        sql: `INSERT INTO study_record (word, action) VALUES (?, 'add')`,
-        params: [item.word],
+        sql: `INSERT INTO study_record (owner, word, action) VALUES (?, ?, 'add')`,
+        params: [cid, item.word],
       });
     }
     dbRunBatch(statements);
@@ -1323,8 +1629,8 @@ app.post('/api/wordbook', async (req, res) => {
     const addedWords = resolved.map((r) => r.word);
     const items = addedWords.length > 0
       ? dbQueryAll(
-          `SELECT * FROM wordbook WHERE word IN (${addedWords.map(() => '?').join(',')})`,
-          addedWords
+          `SELECT * FROM wordbook WHERE owner = ? AND word IN (${addedWords.map(() => '?').join(',')})`,
+          [cid, ...addedWords]
         )
       : [];
 
@@ -1345,7 +1651,8 @@ app.patch('/api/wordbook/:id', (req, res) => {
     const id = Number.parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
 
-    const row = dbQueryAll('SELECT * FROM wordbook WHERE id = ?', [id])[0];
+    const cid = clientIdOf(res);
+    const row = dbQueryAll('SELECT * FROM wordbook WHERE id = ? AND owner = ?', [id, cid])[0];
     if (!row) return res.status(404).json({ error: '单词不存在' });
 
     const sets: string[] = [];
@@ -1378,8 +1685,12 @@ app.patch('/api/wordbook/:id', (req, res) => {
     }
 
     sets.push("updated_at = datetime('now', 'localtime')");
-    dbRun(`UPDATE wordbook SET ${sets.join(', ')} WHERE id = ?`, [...params, id]);
-    const updated = dbQueryAll('SELECT * FROM wordbook WHERE id = ?', [id])[0];
+    dbRun(`UPDATE wordbook SET ${sets.join(', ')} WHERE id = ? AND owner = ?`, [
+      ...params,
+      id,
+      cid,
+    ]);
+    const updated = dbQueryAll('SELECT * FROM wordbook WHERE id = ? AND owner = ?', [id, cid])[0];
     res.json({ success: true, item: updated });
   } catch (error) {
     console.error('Error updating wordbook item:', error);
@@ -1391,7 +1702,11 @@ app.delete('/api/wordbook/:id', (req, res) => {
   try {
     const id = Number.parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
-    dbRun('DELETE FROM wordbook WHERE id = ?', [id]);
+    const cid = clientIdOf(res);
+    const existing = dbQueryAll('SELECT id FROM wordbook WHERE id = ? AND owner = ?', [id, cid])[0];
+    if (!existing) return res.status(404).json({ error: '单词不存在' });
+
+    dbRun('DELETE FROM wordbook WHERE id = ? AND owner = ?', [id, cid]);
     res.json({ success: true });
   } catch (error) {
     console.error('Error deleting wordbook item:', error);
@@ -1406,8 +1721,16 @@ app.post('/api/wordbook/batch-delete', (req, res) => {
       : [];
     if (ids.length === 0) return res.status(400).json({ error: '缺少要删除的 ID' });
 
-    dbRun(`DELETE FROM wordbook WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
-    res.json({ success: true, deleted: ids.length });
+    const cid = clientIdOf(res);
+    const owned = dbQueryAll(
+      `SELECT id FROM wordbook WHERE owner = ? AND id IN (${ids.map(() => '?').join(',')})`,
+      [cid, ...ids]
+    );
+    dbRun(`DELETE FROM wordbook WHERE owner = ? AND id IN (${ids.map(() => '?').join(',')})`, [
+      cid,
+      ...ids,
+    ]);
+    res.json({ success: true, deleted: owned.length });
   } catch (error) {
     console.error('Error batch deleting wordbook items:', error);
     res.status(500).json({ error: '批量删除失败' });
@@ -1418,6 +1741,7 @@ app.post('/api/wordbook/batch-delete', (req, res) => {
 
 app.get('/api/review/queue', (req, res) => {
   try {
+    const cid = clientIdOf(res);
     const limit = parsePositiveInt(req.query.limit, 20, 100);
     const mode = req.query.mode === 'wrong' ? 'wrong' : 'due';
     const where =
@@ -1428,11 +1752,15 @@ app.get('/api/review/queue', (req, res) => {
       mode === 'wrong' ? 'wrong_count DESC, updated_at DESC, id ASC' : 'due_at ASC, id ASC';
 
     const items = dbQueryAll(
-      `SELECT * FROM wordbook WHERE ${where} ORDER BY ${orderBy} LIMIT ?`,
-      [limit]
+      `SELECT * FROM wordbook WHERE owner = ? AND (${where}) ORDER BY ${orderBy} LIMIT ?`,
+      [cid, limit]
     );
-    const dueCount = dbQueryAll(`SELECT COUNT(*) AS c FROM wordbook WHERE ${where}`)[0]?.c ?? 0;
-    const totalCount = dbQueryAll('SELECT COUNT(*) AS c FROM wordbook')[0]?.c ?? 0;
+    const dueCount = dbQueryAll(
+      `SELECT COUNT(*) AS c FROM wordbook WHERE owner = ? AND (${where})`,
+      [cid]
+    )[0]?.c ?? 0;
+    const totalCount = dbQueryAll('SELECT COUNT(*) AS c FROM wordbook WHERE owner = ?', [cid])[0]
+      ?.c ?? 0;
     res.json({ items, dueCount, totalCount, mode });
   } catch (error) {
     console.error('Error fetching review queue:', error);
@@ -1448,7 +1776,8 @@ app.post('/api/review/:id', (req, res) => {
       return res.status(400).json({ error: '参数无效' });
     }
 
-    const row = dbQueryAll('SELECT * FROM wordbook WHERE id = ?', [id])[0];
+    const cid = clientIdOf(res);
+    const row = dbQueryAll('SELECT * FROM wordbook WHERE id = ? AND owner = ?', [id, cid])[0];
     if (!row) return res.status(404).json({ error: '单词不存在' });
 
     const next = scheduleNextReview(row, quality as ReviewQuality);
@@ -1464,7 +1793,7 @@ app.post('/api/review/:id', (req, res) => {
                 correct_count = correct_count + ?,
                 wrong_count = wrong_count + ?,
                 updated_at = datetime('now', 'localtime')
-              WHERE id = ?`,
+              WHERE id = ? AND owner = ?`,
         params: [
           next.repetitions,
           next.ease,
@@ -1474,11 +1803,12 @@ app.post('/api/review/:id', (req, res) => {
           isCorrect,
           isCorrect ? 0 : 1,
           id,
+          cid,
         ],
       },
       {
-        sql: 'INSERT INTO study_record (word, action, quality) VALUES (?, ?, ?)',
-        params: [row.word, actionMap[quality as ReviewQuality], quality],
+        sql: 'INSERT INTO study_record (owner, word, action, quality) VALUES (?, ?, ?, ?)',
+        params: [cid, row.word, actionMap[quality as ReviewQuality], quality],
       },
     ]);
 
@@ -1506,7 +1836,8 @@ app.get('/api/quiz', (req, res) => {
     const mode = req.query.mode === 'spelling' ? 'spelling' : 'choice';
     const pool = dbQueryAll(
       `SELECT id, word, phonetic, translation FROM wordbook
-       WHERE translation IS NOT NULL AND translation != ''`
+       WHERE owner = ? AND translation IS NOT NULL AND translation != ''`,
+      [clientIdOf(res)]
     );
 
     if (mode === 'spelling') {
@@ -1583,17 +1914,18 @@ app.post('/api/quiz/result', (req, res) => {
     const results = Array.isArray(req.body?.results) ? req.body.results : [];
     if (results.length === 0) return res.status(400).json({ error: '缺少测验结果' });
 
+    const cid = clientIdOf(res);
     const statements: { sql: string; params: any[] }[] = [];
     for (const item of results) {
       const id = Number.parseInt(String(item?.id), 10);
       if (!Number.isFinite(id)) continue;
-      const row = dbQueryAll('SELECT * FROM wordbook WHERE id = ?', [id])[0];
+      const row = dbQueryAll('SELECT * FROM wordbook WHERE id = ? AND owner = ?', [id, cid])[0];
       if (!row) continue;
 
       const correct = Boolean(item?.correct);
       statements.push({
-        sql: 'INSERT INTO study_record (word, action) VALUES (?, ?)',
-        params: [row.word, correct ? 'quiz_correct' : 'quiz_wrong'],
+        sql: 'INSERT INTO study_record (owner, word, action) VALUES (?, ?, ?)',
+        params: [cid, row.word, correct ? 'quiz_correct' : 'quiz_wrong'],
       });
 
       if (correct) {
@@ -1602,8 +1934,8 @@ app.post('/api/quiz/result', (req, res) => {
                   review_count = review_count + 1,
                   correct_count = correct_count + 1,
                   last_review_at = datetime('now', 'localtime')
-                WHERE id = ?`,
-          params: [id],
+                WHERE id = ? AND owner = ?`,
+          params: [id, cid],
         });
       } else {
         statements.push({
@@ -1613,8 +1945,8 @@ app.post('/api/quiz/result', (req, res) => {
                   status = 'learning',
                   due_at = datetime('now', 'localtime'),
                   last_review_at = datetime('now', 'localtime')
-                WHERE id = ?`,
-          params: [id],
+                WHERE id = ? AND owner = ?`,
+          params: [id, cid],
         });
       }
     }
@@ -1631,42 +1963,51 @@ app.post('/api/quiz/result', (req, res) => {
 
 app.get('/api/stats', (_req, res) => {
   try {
+    const cid = clientIdOf(res);
     const wordbookRow = dbQueryAll(
       `SELECT COUNT(*) AS total,
               SUM(CASE WHEN status = 'mastered' THEN 1 ELSE 0 END) AS mastered
-       FROM wordbook`
+       FROM wordbook WHERE owner = ?`,
+      [cid]
     )[0] ?? { total: 0, mastered: 0 };
 
     const dueCount = dbQueryAll(
-      `SELECT COUNT(*) AS c FROM wordbook WHERE due_at IS NULL OR due_at <= datetime('now', 'localtime')`
+      `SELECT COUNT(*) AS c FROM wordbook
+       WHERE owner = ? AND (due_at IS NULL OR due_at <= datetime('now', 'localtime'))`,
+      [cid]
     )[0]?.c ?? 0;
 
     const todayStudied = dbQueryAll(
       `SELECT COUNT(DISTINCT word) AS c FROM study_record
-       WHERE action != 'add' AND date(created_at) = date('now', 'localtime')`
+       WHERE owner = ? AND action != 'add' AND date(created_at) = date('now', 'localtime')`,
+      [cid]
     )[0]?.c ?? 0;
 
     const todayAdded = dbQueryAll(
       `SELECT COUNT(*) AS c FROM study_record
-       WHERE action = 'add' AND date(created_at) = date('now', 'localtime')`
+       WHERE owner = ? AND action = 'add' AND date(created_at) = date('now', 'localtime')`,
+      [cid]
     )[0]?.c ?? 0;
 
     const practiceRow = dbQueryAll(
       `SELECT COUNT(*) AS total,
               SUM(CASE WHEN action IN ('review_known', 'quiz_correct') THEN 1 ELSE 0 END) AS correct
        FROM study_record
-       WHERE action LIKE 'review_%' OR action LIKE 'quiz_%'`
+       WHERE owner = ? AND (action LIKE 'review_%' OR action LIKE 'quiz_%')`,
+      [cid]
     )[0] ?? { total: 0, correct: 0 };
 
     const totalAdded = dbQueryAll(
-      `SELECT COUNT(*) AS c FROM study_record WHERE action = 'add'`
+      `SELECT COUNT(*) AS c FROM study_record WHERE owner = ? AND action = 'add'`,
+      [cid]
     )[0]?.c ?? 0;
 
     const activityRows = dbQueryAll(
       `SELECT date(created_at) AS d, COUNT(DISTINCT word) AS c
        FROM study_record
-       WHERE action != 'add' AND date(created_at) >= date('now', 'localtime', '-13 days')
-       GROUP BY d`
+       WHERE owner = ? AND action != 'add' AND date(created_at) >= date('now', 'localtime', '-13 days')
+       GROUP BY d`,
+      [cid]
     );
     const activityMap = new Map<string, number>(activityRows.map((r: any) => [r.d, r.c]));
 
@@ -1680,9 +2021,10 @@ app.get('/api/stats', (_req, res) => {
 
     // 连续学习天数：今天没有记录时从昨天开始回看
     const activeDates = new Set<string>(
-      dbQueryAll('SELECT DISTINCT date(created_at) AS d FROM study_record WHERE action != \'add\'').map(
-        (r: any) => r.d
-      )
+      dbQueryAll(
+        'SELECT DISTINCT date(created_at) AS d FROM study_record WHERE owner = ? AND action != \'add\'',
+        [cid]
+      ).map((r: any) => r.d)
     );
     let streakDays = 0;
     const cursor = new Date();
@@ -1697,16 +2039,19 @@ app.get('/api/stats', (_req, res) => {
     const topWrongWords = dbQueryAll(
       `SELECT word, phonetic, translation, wrong_count
        FROM wordbook
-       WHERE wrong_count > 0
+       WHERE owner = ? AND wrong_count > 0
        ORDER BY wrong_count DESC, updated_at DESC
-       LIMIT 10`
+       LIMIT 10`,
+      [cid]
     );
 
     const recentRecords = dbQueryAll(
       `SELECT word, action, quality, created_at
        FROM study_record
+       WHERE owner = ?
        ORDER BY id DESC
-       LIMIT 20`
+       LIMIT 20`,
+      [cid]
     );
 
     const practiceTotal = Number(practiceRow.total) || 0;
@@ -1740,12 +2085,14 @@ app.get('/api/stats', (_req, res) => {
 
 app.get('/api/stats/activity', (req, res) => {
   try {
+    const cid = clientIdOf(res);
     const days = parsePositiveInt(req.query.days, 365, 730);
     const rows = dbQueryAll(
       `SELECT date(created_at) AS d, COUNT(DISTINCT word) AS c
        FROM study_record
-       WHERE action != 'add'
-       GROUP BY d`
+       WHERE owner = ? AND action != 'add'
+       GROUP BY d`,
+      [cid]
     );
     const counts = new Map<string, number>(
       rows.map((r: any) => [String(r.d), Number(r.c) || 0])

@@ -1,5 +1,6 @@
 import axios from 'axios';
 
+import { API_BASE } from '@/services/config';
 import { fileToBase64 } from '@/utils/fileToBase64';
 
 export interface OcrWord {
@@ -17,7 +18,7 @@ export interface OcrResult {
 }
 
 export async function recognizeImage(imageBase64: string): Promise<OcrResult> {
-  const response = await axios.post('/api/ocr', { imageBase64 });
+  const response = await axios.post(`${API_BASE}/ocr`, { imageBase64 });
 
   const data = response.data;
 
@@ -32,7 +33,7 @@ export async function recognizeImage(imageBase64: string): Promise<OcrResult> {
 export async function extractTextFromFile(file: File): Promise<string> {
   const fileBase64 = await fileToBase64(file);
   try {
-    const response = await axios.post('/api/extract-text', {
+    const response = await axios.post(`${API_BASE}/extract-text`, {
       fileName: file.name,
       fileBase64,
     });

@@ -122,7 +122,10 @@ export default function QuizPage() {
             </div>
             <h1 className="mt-4 text-lg font-semibold">单词测验</h1>
             <p className="mt-1 text-sm text-muted-foreground">
-              从生词本随机抽取最多 {QUIZ_SIZE} 个单词。答错的单词会自动回到复习队列。
+              <span className="sm:hidden">随机抽最多 {QUIZ_SIZE} 个单词，答错自动进入复习。</span>
+              <span className="hidden sm:inline">
+                从生词本随机抽取最多 {QUIZ_SIZE} 个单词。答错的单词会自动回到复习队列。
+              </span>
             </p>
             <div className="mt-5 flex gap-2">
               <Button
@@ -247,14 +250,14 @@ export default function QuizPage() {
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
-      <header className="mb-4 flex items-end justify-between">
+      <header className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">测验</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             第 {index + 1} / {questions.length} 题
           </p>
         </div>
-        <Badge variant="secondary">
+        <Badge variant="secondary" className="self-start sm:self-auto">
           {current.type === "spelling" ? "拼写" : current.type === "en2zh" ? "英译中" : "中译英"}
         </Badge>
       </header>
@@ -262,8 +265,8 @@ export default function QuizPage() {
       <Progress value={((index + (isAnswered ? 1 : 0)) / questions.length) * 100} className="mb-6" />
 
       <Card>
-        <CardContent className="px-6 py-8">
-          <p className="text-center text-3xl font-semibold tracking-tight md:text-4xl">
+        <CardContent className="px-4 py-6 sm:px-6 sm:py-8">
+          <p className="break-words text-center text-3xl font-semibold tracking-tight md:text-4xl">
             {current.prompt}
           </p>
           {current.type === "en2zh" && current.phonetic && (
@@ -285,7 +288,7 @@ export default function QuizPage() {
                     submitSpelling();
                   }
                 }}
-                placeholder="输入英文单词后按回车"
+                placeholder="输入英文单词"
                 disabled={isAnswered}
                 autoFocus
                 className="text-center text-lg"
@@ -299,7 +302,11 @@ export default function QuizPage() {
                   >
                     提交答案
                   </Button>
-                  <Button variant="outline" className="text-[18px]" onClick={giveUp}>
+                  <Button
+                    variant="outline"
+                    className="text-sm sm:text-[18px]"
+                    onClick={giveUp}
+                  >
                     提示
                   </Button>
                 </div>
@@ -361,7 +368,7 @@ export default function QuizPage() {
         </CardContent>
       </Card>
 
-      <p className="mt-4 text-center text-[21px] text-muted-foreground">
+      <p className="mt-4 hidden text-center text-[21px] text-muted-foreground lg:block">
         {current.type === "spelling"
           ? "输入答案后按回车提交"
           : "按数字键 1-4 可以快速选择答案"}

@@ -192,14 +192,19 @@ export default function StatsPage() {
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
-      <header className="mb-6 flex items-end justify-between gap-3">
+      <header className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">学习统计</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             收录 {stats.totalAdded} 次 · 累计练习 {stats.practiceTotal} 次
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => void load()}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="self-start sm:self-auto"
+          onClick={() => void load()}
+        >
           <RefreshCw className="mr-2 h-4 w-4" />
           刷新
         </Button>
@@ -307,6 +312,7 @@ export default function StatsPage() {
                 <Button
                   key={preset}
                   size="sm"
+                  className="px-2 sm:px-4"
                   variant={safeGoal === preset ? "default" : "outline"}
                   disabled={goalLocked || goalSaving}
                   onClick={() => void applyGoal(preset)}

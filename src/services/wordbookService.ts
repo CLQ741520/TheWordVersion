@@ -1,13 +1,12 @@
 import axios from "axios";
 
+import { API_BASE } from "@/services/config";
 import type {
   AddWordbookResult,
   WordbookItem,
   WordbookListResponse,
   WordbookStatus,
 } from "@/types/study";
-
-const API_BASE = "/api";
 
 function toErrorMessage(error: unknown, fallback: string): string {
   if (axios.isAxiosError(error)) {

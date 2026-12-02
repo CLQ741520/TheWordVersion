@@ -17,15 +17,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
-        <div className="mx-auto flex max-w-6xl flex-col items-center gap-3 px-4 pb-3 pt-[27px]">
+        <div className="mx-auto flex max-w-6xl flex-col items-center gap-2 px-3 pb-2 pt-3 sm:gap-3 sm:px-4 sm:pb-3 sm:pt-[27px]">
           <NavLink
             to="/"
-            className="flex shrink-0 items-center justify-center gap-2 text-[32px] font-semibold tracking-tight"
+            className="flex shrink-0 items-center justify-center gap-2 text-[24px] font-semibold tracking-tight sm:text-[32px]"
           >
-            <span className="flex h-11 w-11 items-center justify-center rounded-md bg-primary text-[32px] text-primary-foreground">
+            <span className="flex h-9 w-9 items-center justify-center rounded-md bg-primary text-[22px] text-primary-foreground sm:h-11 sm:w-11 sm:text-[32px]">
               A
             </span>
-            <span className="hidden sm:inline">AsyWL</span>
+            <span>AsyWL</span>
             <span className="hidden text-[21px] font-normal text-muted-foreground md:inline">
               AsyWordLearning
             </span>
@@ -33,7 +33,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
               · 忆廿
             </span>
           </NavLink>
-          <nav className="flex flex-wrap items-center justify-center gap-2">
+          <nav className="grid w-full grid-cols-3 gap-1.5 sm:flex sm:flex-wrap sm:items-center sm:justify-center sm:gap-2">
             {navItems.map(({ to, label, icon: Icon, end }) => (
               <NavLink
                 key={to}
@@ -41,14 +41,14 @@ export function AppLayout({ children }: { children: ReactNode }) {
                 end={end}
                 className={({ isActive }) =>
                   cn(
-                    "flex h-[77px] shrink-0 items-center justify-center gap-2 rounded-lg px-5 text-[32px] font-medium transition-colors",
+                    "flex h-11 items-center justify-center gap-1.5 rounded-lg px-2 text-[17px] font-medium transition-colors sm:h-[60px] sm:shrink-0 sm:gap-2 sm:px-4 sm:text-[21px] md:h-[77px] md:px-5 md:text-[32px]",
                     isActive
                       ? "bg-secondary text-secondary-foreground"
                       : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                   )
                 }
               >
-                <Icon className="h-8 w-8" />
+                <Icon className="h-4 w-4 shrink-0 sm:h-6 sm:w-6 md:h-8 md:w-8" />
                 <span>{label}</span>
               </NavLink>
             ))}

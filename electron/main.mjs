@@ -6,8 +6,10 @@ import fs from 'node:fs';
 import net from 'node:net';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import crypto from 'node:crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 
 app.setName('AsyWL');
 
@@ -18,7 +20,25 @@ if (!gotLock) {
 
 let mainWindow = null;
 let serverPort = 0;
+let desktopClientId = '';
 let quitting = false;
+
+/**
+ * 持久化桌面设备 ID。
+ * Electron 每次启动端口不同，localStorage 按 origin（含端口）隔离，不能依赖它。
+ */
+function getOrCreateDesktopClientId(userData) {
+  const file = path.join(userData, 'client-id');
+  try {
+    const value = fs.readFileSync(file, 'utf8').trim();
+    if (CLIENT_ID_PATTERN.test(value)) return value;
+  } catch {
+    // 文件不存在或不可读时生成新 ID
+  }
+  const id = crypto.randomUUID();
+  fs.writeFileSync(file, id, { mode: 0o600 });
+  return id;
+}
 
 /** 让系统分配一个空闲端口，避免与本地其他服务冲突 */
 function findFreePort() {
@@ -103,6 +123,10 @@ async function startServer() {
   const envFile = findEnvFile();
   if (envFile) loadEnvFile(envFile);
 
+  // 设备 ID 必须在导入服务端之前准备好：旧库迁移时据此归属旧数据
+  desktopClientId = getOrCreateDesktopClientId(userData);
+  process.env.LEGACY_OWNER_TARGET = desktopClientId;
+
   const port = await findFreePort();
   serverPort = port;
   process.env.PORT = String(port);
@@ -151,7 +175,9 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.loadURL(`http://127.0.0.1:${serverPort}`);
+  mainWindow.loadURL(
+    `http://127.0.0.1:${serverPort}/?asywl-client-id=${encodeURIComponent(desktopClientId)}`
+  );
 }
 
 app.on('second-instance', () => {

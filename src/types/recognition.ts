@@ -20,6 +20,21 @@ export interface RecognitionWord {
   inWordbook: boolean;
 }
 
+/** 识别历史中的单词明细（导出用，带音标与中译） */
+export interface RecognitionWordItem {
+  recordId: number;
+  imageName: string;
+  createdAt: string;
+  word: string;
+  phonetic: string;
+  translation: string;
+}
+
+export interface RecognitionWordsResponse {
+  items: RecognitionWordItem[];
+  total: number;
+}
+
 export interface RecognitionDetail {
   id: number;
   imageName: string;

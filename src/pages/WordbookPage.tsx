@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ExportDialog } from "@/components/common/ExportDialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -48,6 +49,7 @@ import {
 import type { WordbookItem, WordbookStatus } from "@/types/study";
 import { formatDueLabel as formatDue } from "@/lib/date";
 import { exportClozeToXlsx, exportWordbookToXlsx } from "@/utils/exportXlsx";
+import { isNativeApp } from "@/utils/saveFile";
 
 const PAGE_SIZE = 15;
 
@@ -74,6 +76,8 @@ export default function WordbookPage() {
   });
   const [saving, setSaving] = useState(false);
   const [exportingCloze, setExportingCloze] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportClozeOpen, setExportClozeOpen] = useState(false);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -213,10 +217,16 @@ export default function WordbookPage() {
       const all = await fetchAllWordbookWords({ q: debouncedQ, status });
       if (all.length === 0) {
         toast.error("没有可导出的单词");
+        setExportOpen(false);
         return;
       }
-      exportWordbookToXlsx(all);
-      toast.success(`已导出 ${all.length} 个单词`);
+      await exportWordbookToXlsx(all);
+      toast.success(
+        isNativeApp()
+          ? `已生成 ${all.length} 个单词，请在系统面板中选择保存位置`
+          : `已导出 ${all.length} 个单词`
+      );
+      setExportOpen(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "导出失败");
     } finally {
@@ -230,10 +240,16 @@ export default function WordbookPage() {
       const all = await fetchAllWordbookWords({ q: debouncedQ, status });
       if (all.length === 0) {
         toast.error("没有可导出的单词");
+        setExportClozeOpen(false);
         return;
       }
-      exportClozeToXlsx(all);
-      toast.success(`已生成 ${all.length} 个单词的挖空练习`);
+      await exportClozeToXlsx(all);
+      toast.success(
+        isNativeApp()
+          ? `已生成 ${all.length} 个单词的挖空练习，请在系统面板中选择保存位置`
+          : `已生成 ${all.length} 个单词的挖空练习`
+      );
+      setExportClozeOpen(false);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "导出挖空题失败");
     } finally {
@@ -305,7 +321,7 @@ export default function WordbookPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">我的生词本</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            共 {total} 个单词，支持搜索、编辑、导出与复习。
+            共 {total} 个单词<span className="hidden sm:inline">，支持搜索、编辑、导出与复习</span>
           </p>
         </div>
         <div className="flex flex-wrap justify-center gap-2">
@@ -315,7 +331,11 @@ export default function WordbookPage() {
               去复习
             </Link>
           </Button>
-          <Button variant="outline" onClick={handleExport} disabled={exporting || total === 0}>
+          <Button
+            variant="outline"
+            onClick={() => setExportOpen(true)}
+            disabled={exporting || total === 0}
+          >
             {exporting ? (
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
             ) : (
@@ -325,7 +345,7 @@ export default function WordbookPage() {
           </Button>
           <Button
             variant="outline"
-            onClick={handleExportCloze}
+            onClick={() => setExportClozeOpen(true)}
             disabled={exportingCloze || total === 0}
           >
             {exportingCloze ? (
@@ -379,7 +399,7 @@ export default function WordbookPage() {
             </div>
           </div>
 
-          <div className="mt-4 overflow-x-auto rounded-md border">
+          <div className="mt-4 hidden overflow-x-auto rounded-md border lg:block">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -401,6 +421,62 @@ export default function WordbookPage() {
               </TableHeader>
               <TableBody>{rows}</TableBody>
             </Table>
+          </div>
+
+          <div className="mt-4 space-y-2 lg:hidden">
+            {items.map((item) => {
+              const due = formatDue(item.due_at);
+              return (
+                <div key={item.id} className="rounded-md border p-3">
+                  <div className="flex items-start gap-2">
+                    <Checkbox
+                      checked={selected.has(item.id)}
+                      onCheckedChange={(checked) => toggleOne(item.id, checked === true)}
+                      aria-label={`选择 ${item.word}`}
+                      className="mt-1"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="truncate text-sm font-medium">{item.word}</p>
+                        <Badge variant={item.status === "mastered" ? "success" : "secondary"}>
+                          {item.status === "mastered" ? "已掌握" : "学习中"}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                        {item.phonetic || "-"}
+                      </p>
+                      <p className="mt-1 line-clamp-2 text-sm">{item.translation || "-"}</p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                        <span>
+                          复习 {item.review_count} 次（{item.correct_count} 对 / {item.wrong_count}{" "}
+                          错）
+                        </span>
+                        {due.overdue ? (
+                          <Badge variant="warning">待复习</Badge>
+                        ) : (
+                          <span>{due.text}</span>
+                        )}
+                      </div>
+                      <div className="mt-2 flex justify-end gap-1">
+                        <Button variant="ghost" size="sm" onClick={() => openEdit(item)}>
+                          <Pencil className="mr-1 h-3.5 w-3.5" />
+                          编辑
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-destructive hover:text-destructive"
+                          onClick={() => handleDelete(item)}
+                        >
+                          <Trash2 className="mr-1 h-3.5 w-3.5" />
+                          删除
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           {loading && (
@@ -557,6 +633,35 @@ export default function WordbookPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ExportDialog
+        open={exportOpen}
+        onOpenChange={setExportOpen}
+        title="导出 Excel"
+        description={
+          <>
+            将导出{debouncedQ || status ? "当前筛选结果的" : "全部"} {total}{" "}
+            个单词，包含音标、中译与复习进度。
+          </>
+        }
+        busy={exporting}
+        onConfirm={() => void handleExport()}
+      />
+
+      <ExportDialog
+        open={exportClozeOpen}
+        onOpenChange={setExportClozeOpen}
+        title="导出挖空题"
+        description={
+          <>
+            将生成{debouncedQ || status ? "当前筛选结果的" : "全部"} {total}{" "}
+            个单词的挖空练习，包含「挖空练习」和「答案」两个工作表。
+          </>
+        }
+        confirmText="生成挖空题"
+        busy={exportingCloze}
+        onConfirm={() => void handleExportCloze()}
+      />
     </div>
   );
 }

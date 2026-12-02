@@ -196,7 +196,7 @@ export default function ReviewPage() {
 
   return (
     <div className="mx-auto max-w-2xl px-4 py-8">
-      <header className="mb-4 flex items-end justify-between">
+      <header className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">
             {mode === "wrong" ? "错词专项复习" : "复习"}
@@ -206,7 +206,10 @@ export default function ReviewPage() {
             {Math.min(index + 1, queue.length)} / {queue.length}
           </p>
         </div>
-        <Badge variant={mode === "wrong" ? "destructive" : "secondary"}>
+        <Badge
+          variant={mode === "wrong" ? "destructive" : "secondary"}
+          className="self-start sm:self-auto"
+        >
           {mode === "wrong" ? "错词强化" : "间隔重复"}
         </Badge>
       </header>
@@ -226,21 +229,23 @@ export default function ReviewPage() {
       )}
 
       <Card>
-        <CardContent className="px-6 py-12">
+        <CardContent className="px-4 py-8 sm:px-6 sm:py-12">
           <div className="flex min-h-[200px] flex-col items-center justify-center text-center">
-            <p className="text-4xl font-semibold tracking-tight md:text-5xl">{current.word}</p>
+            <p className="break-all text-4xl font-semibold tracking-tight md:text-5xl">
+              {current.word}
+            </p>
             {current.phonetic && (
               <p className="mt-2 font-mono text-sm text-muted-foreground">{current.phonetic}</p>
             )}
 
             {!revealed ? (
               <Button
-                className="mt-[27px] h-[77px] min-w-[280px] px-10 text-lg"
+                className="mt-6 h-14 min-w-0 px-8 text-base sm:mt-[27px] sm:h-[77px] sm:min-w-[280px] sm:px-10 sm:text-lg"
                 onClick={() => setRevealed(true)}
               >
                 <Eye className="mr-2 h-4 w-4" />
                 显示释义
-                <span className="ml-1 text-xs opacity-70">（空格）</span>
+                <span className="ml-1 hidden text-xs opacity-70 lg:inline">（空格）</span>
               </Button>
             ) : (
               <div className="mt-8 w-full">
@@ -259,7 +264,7 @@ export default function ReviewPage() {
                     onClick={() => void handleQuality(0)}
                   >
                     忘记
-                    <span className="ml-1 text-xs opacity-70">1</span>
+                    <span className="ml-1 hidden text-xs opacity-70 lg:inline">1</span>
                   </Button>
                   <Button
                     variant="outline"
@@ -268,7 +273,7 @@ export default function ReviewPage() {
                     onClick={() => void handleQuality(1)}
                   >
                     模糊
-                    <span className="ml-1 text-xs opacity-70">2</span>
+                    <span className="ml-1 hidden text-xs opacity-70 lg:inline">2</span>
                   </Button>
                   <Button
                     variant="outline"
@@ -277,7 +282,7 @@ export default function ReviewPage() {
                     onClick={() => void handleQuality(2)}
                   >
                     认识
-                    <span className="ml-1 text-xs opacity-70">3</span>
+                    <span className="ml-1 hidden text-xs opacity-70 lg:inline">3</span>
                   </Button>
                 </div>
               </div>
@@ -286,7 +291,7 @@ export default function ReviewPage() {
         </CardContent>
       </Card>
 
-      <p className="mt-4 text-center text-xs text-muted-foreground">
+      <p className="mt-4 hidden text-center text-xs text-muted-foreground lg:block">
         快捷键：空格显示释义，1 / 2 / 3 分别选择忘记 / 模糊 / 认识
       </p>
     </div>

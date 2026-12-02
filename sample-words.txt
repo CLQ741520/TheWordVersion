@@ -1,0 +1,10 @@
+education 教育
+environment 环境
+knowledge 知识
+practice 练习
+challenge 挑战
+improve 提高
+opportunity 机会
+remember 记住
+ability 能力
+happy 快乐的
