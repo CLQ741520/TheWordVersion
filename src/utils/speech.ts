@@ -1,6 +1,9 @@
+import { toast } from "sonner";
+
 export type Accent = "US" | "UK";
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
+let warnedAboutVoice = false;
 
 function loadVoices() {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
@@ -14,6 +17,13 @@ if (typeof window !== "undefined" && "speechSynthesis" in window) {
 
 export function canSpeak(): boolean {
   return typeof window !== "undefined" && "speechSynthesis" in window;
+}
+
+/** 系统是否至少提供一个英语语音（中文 Windows 常见为没有） */
+export function hasEnglishVoice(): boolean {
+  if (!canSpeak()) return false;
+  if (cachedVoices.length === 0) loadVoices();
+  return cachedVoices.some((item) => item.lang.toLowerCase().startsWith("en"));
 }
 
 /** 朗读单词；返回 false 表示当前环境不支持语音合成 */
@@ -33,8 +43,25 @@ export function speakWord(text: string, accent: Accent = "US"): boolean {
     cachedVoices.find((item) => normalized(item.lang) === lang.toLowerCase()) ??
     cachedVoices.find((item) => normalized(item.lang).startsWith("en"));
   if (voice) utterance.voice = voice;
+  else if (!warnedAboutVoice) {
+    warnedAboutVoice = true;
+    toast.warning("未检测到英语语音，将使用系统默认语音；可在 Windows「设置 → 时间和语言 → 语音」中添加英语语音包");
+  }
 
-  synth.speak(utterance);
+  utterance.onerror = (event) => {
+    toast.error(
+      event.error === "not-allowed"
+        ? "语音播放被系统拦截，请检查系统声音设置后重试"
+        : "语音播放失败，请在 Windows「设置 → 时间和语言 → 语音」中安装英语语音包后重试"
+    );
+  };
+
+  try {
+    synth.speak(utterance);
+  } catch {
+    toast.error("语音播放失败，请检查系统声音设置后重试");
+    return false;
+  }
   return true;
 }
 

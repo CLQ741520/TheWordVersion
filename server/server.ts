@@ -74,7 +74,19 @@ const CLIENT_ID_HEADER = 'X-Client-Id';
 const CLIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 
 async function initDatabase() {
-  const SQL = await initSqlJs();
+  // 显式定位 sql.js 的 wasm：避免打包后依赖默认 __dirname 解析失败导致整个服务起不来
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const wasmCandidates = [
+    path.join(__dirname, '..', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm'),
+    ...(resourcesPath
+      ? [path.join(resourcesPath, 'app.asar.unpacked', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm')]
+      : []),
+  ];
+  const wasmPath = wasmCandidates.find((file) => fs.existsSync(file));
+  if (!wasmPath) {
+    throw new Error(`找不到 sql.js wasm 文件，已尝试：${wasmCandidates.join(' | ')}`);
+  }
+  const SQL = await initSqlJs({ locateFile: () => wasmPath });
 
   // 确保 data 目录存在
   const dataDir = path.dirname(DB_PATH);

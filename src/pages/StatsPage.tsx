@@ -284,6 +284,7 @@ export default function StatsPage() {
         <button
           type="button"
           className="btn ghost"
+          data-testid="stats-export"
           disabled={!stats || !activity || exporting}
           onClick={() => void handleExport()}
         >

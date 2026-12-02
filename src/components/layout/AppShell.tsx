@@ -174,7 +174,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </button>
         </div>
 
-        <nav className="nav" aria-label="主导航">
+        <nav className="nav" aria-label="主导航" data-testid="app-nav">
           <div className="nav-group">
             <div className="nav-label">学习</div>
             {renderNav(studyNav)}

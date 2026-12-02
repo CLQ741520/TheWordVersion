@@ -13,6 +13,16 @@ const CLIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 
 app.setName('AsyWL');
 
+// 测试/隔离环境：可用 ASYWL_USER_DATA_DIR 或 --asywl-user-data-dir 指定数据目录。
+// 必须在 requestSingleInstanceLock 与任何 getPath('userData') 之前设置。
+const userDataOverride =
+  process.env.ASYWL_USER_DATA_DIR || app.commandLine.getSwitchValue('asywl-user-data-dir');
+if (userDataOverride) {
+  const resolved = path.resolve(userDataOverride);
+  fs.mkdirSync(resolved, { recursive: true });
+  app.setPath('userData', resolved);
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -27,16 +37,35 @@ let quitting = false;
  * 持久化桌面设备 ID。
  * Electron 每次启动端口不同，localStorage 按 origin（含端口）隔离，不能依赖它。
  */
-function getOrCreateDesktopClientId(userData) {
-  const file = path.join(userData, 'client-id');
+function readClientId(file) {
   try {
     const value = fs.readFileSync(file, 'utf8').trim();
     if (CLIENT_ID_PATTERN.test(value)) return value;
   } catch {
-    // 文件不存在或不可读时生成新 ID
+    // 文件不存在或不可读
   }
-  const id = crypto.randomUUID();
-  fs.writeFileSync(file, id, { mode: 0o600 });
+  return '';
+}
+
+function getOrCreateDesktopClientId(userData) {
+  const file = path.join(userData, 'client-id');
+  const backup = `${file}.bak`;
+
+  // 主文件损坏时回退备份，避免"换新设备 ID → 旧数据看不见"
+  const primary = readClientId(file);
+  const id = primary || readClientId(backup) || crypto.randomUUID();
+
+  // 主文件缺失或损坏时重建（原子写：先写临时文件再改名，避免崩溃留下半截文件）
+  if (primary !== id) {
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, id, { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  }
+  try {
+    fs.writeFileSync(backup, id, { mode: 0o600 });
+  } catch {
+    // 备份失败不影响主文件
+  }
   return id;
 }
 
@@ -199,11 +228,30 @@ app.whenReady().then(async () => {
 
   try {
     await startServer();
+
+    // 兜底：即使渲染层 localStorage 写入失败或 URL 参数丢失，
+    // 所有发往本次内置服务的请求也会携带正确的设备 ID。
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+      { urls: [`http://127.0.0.1:${serverPort}/*`] },
+      (details, callback) => {
+        const headers = details.requestHeaders || {};
+        headers['X-Client-Id'] = desktopClientId;
+        callback({ requestHeaders: headers });
+      }
+    );
+
     createWindow();
   } catch (error) {
+    const detail = error instanceof Error ? error.stack || error.message : String(error);
+    const logFile = path.join(app.getPath('userData'), 'asywl-main.log');
+    try {
+      fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${detail}\n`);
+    } catch {
+      // 日志写入失败不影响提示
+    }
     dialog.showErrorBox(
       'AsyWL 启动失败',
-      `${error instanceof Error ? error.message : String(error)}\n\n请将错误信息反馈给开发者。`
+      `${error instanceof Error ? error.message : String(error)}\n\n日志：${logFile}\n请将日志反馈给开发者。`
     );
     app.quit();
     return;

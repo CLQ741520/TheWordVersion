@@ -23,7 +23,7 @@ interface GoalLock {
   goal: number;
 }
 
-const APP_VERSION = "1.1.0";
+const APP_VERSION = __APP_VERSION__;
 
 export default function SettingsPage() {
   const [theme, setTheme] = useLocalStorage<ThemeValue>("asywl:theme", "light");

@@ -1,6 +1,6 @@
 {
   "name": "asywl",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "AsyWL（AsyWordLearning）· 忆廿 — 卢盛兴个人开发的单词学习工具",
   "author": "卢盛兴",
   "type": "module",
@@ -15,8 +15,9 @@
     "electron:build-server": "node scripts/build-electron-server.mjs",
     "electron:prepare-env": "node scripts/prepare-env.mjs",
     "desktop": "npm run build && npm run electron:build-server && electron .",
-    "dist:win": "npm run build && npm run electron:build-server && npm run electron:prepare-env && electron-builder --win",
+    "dist:win": "npm run build && npm run electron:build-server && npm run electron:prepare-env && node scripts/verify-desktop-build.mjs && electron-builder --win nsis && node scripts/verify-package.mjs",
     "dist:mac": "npm run build && npm run electron:build-server && npm run electron:prepare-env && electron-builder --mac",
+    "smoke:desktop": "node scripts/smoke/desktop-smoke.mjs",
     "build:android": "tsc && vite build --mode android",
     "android:sync": "npm run build:android && npx cap sync android",
     "android:apk": "npm run android:sync && cd android && .\\gradlew.bat assembleDebug"

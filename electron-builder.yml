@@ -22,18 +22,20 @@ win:
   target:
     - target: nsis
       arch: [x64]
-    - target: portable
-      arch: [x64]
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
-  perMachine: false
+  # 为所有用户安装（需要管理员权限），以便可靠结束旧版进程并统一安装到 Program Files
+  perMachine: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: AsyWL
   artifactName: AsyWL-Setup-${version}.${ext}
-portable:
-  artifactName: AsyWL-Portable-${version}.${ext}
+  installerLanguages:
+    - zh_CN
+  include: build/installer.nsh
+  deleteAppDataOnUninstall: false
+  uninstallDisplayName: AsyWL
 mac:
   icon: build/icon.png
   category: public.app-category.education
