@@ -26,8 +26,11 @@ Var AsyWLIsRunning
 Var AsyWLExitCode
 Var AsyWLAttempt
 
+; 注意：NSIS 3.0.4.1 的 FileOpen 模式 "a" 实测仍从文件开头写入（覆盖前文），
+; 必须显式 FileSeek 到末尾才是真正的追加。句柄无效时后续写入静默失败，无需分支。
 !macro ASYWL_LOG _text
   FileOpen $9 "${ASYWL_LOG_FILE}" a
+  FileSeek $9 0 END
   FileWrite $9 "${_text}$\r$\n"
   FileClose $9
 !macroend
@@ -37,6 +40,8 @@ Var AsyWLAttempt
 ; 因此用 findstr 的退出码（0 = 找到，1 = 未找到）。
 ; 注意：本宏在 customCheckAppRunning 中被多次展开，必须使用相对跳转而不是命名标签，
 ; 否则会出现 “label already declared in function”。
+; 实测 NSIS 的相对跳转 +1 指向下一条、+2 指向下下条（即跳过 1 条）：
+; 相等（找到进程）时用 +2 跳过 StrCpy "0"，正好落在宏边界外继续执行。
 !macro ASYWL_IS_RUNNING _result
   nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq ${APP_EXECUTABLE_FILENAME}" /FO CSV /NH | findstr /I /L "${APP_EXECUTABLE_FILENAME}"'
   Pop $AsyWLExitCode
@@ -44,6 +49,16 @@ Var AsyWLAttempt
   StrCpy ${_result} "1"
   StrCmp $AsyWLExitCode "0" +2
   StrCpy ${_result} "0"
+!macroend
+
+; 移除旧版的卸载注册表项，并写入日志。
+; 这样 electron-builder 的 uninstallOldVersion 读不到记录，会直接跳过旧卸载器。
+; 本宏在 customCheckAppRunning 末尾、uninstallOldVersion 之前展开，此时用户
+; 已确认安装且安装器已提权；用户中途取消安装不会触发。
+!macro ASYWL_CLEAR_OLD_UNINSTALL _root _key
+  ReadRegStr $R0 ${_root} "${_key}" UninstallString
+  !insertmacro ASYWL_LOG "旧卸载项 ${_root}: $R0"
+  DeleteRegKey ${_root} "${_key}"
 !macroend
 
 ; 完全替代 electron-builder 的默认实现。
@@ -93,4 +108,18 @@ Var AsyWLAttempt
 
   asywl_already_closed:
     !insertmacro ASYWL_LOG "AsyWL 进程已退出，继续安装"
+
+    ; 仅在安装器中清理旧卸载项；卸载器自身不在 customCheckAppRunning 中执行本段。
+    ; 早期版本的卸载器在静默升级时可能返回非 0，electron-builder 重试 5 次后
+    ; 会以“AsyWL 无法关闭 / 无法卸载旧应用文件”中止安装。移除旧卸载项后，
+    ; uninstallOldVersion 读不到记录会直接跳过，安装继续。
+    ; 旧版程序文件可能残留在旧目录，不影响新版安装、快捷方式和用户数据。
+    !ifndef BUILD_UNINSTALLER
+      !insertmacro ASYWL_CLEAR_OLD_UNINSTALL HKLM ${UNINSTALL_REGISTRY_KEY}
+      !insertmacro ASYWL_CLEAR_OLD_UNINSTALL HKCU ${UNINSTALL_REGISTRY_KEY}
+      !ifdef UNINSTALL_REGISTRY_KEY_2
+        !insertmacro ASYWL_CLEAR_OLD_UNINSTALL HKLM ${UNINSTALL_REGISTRY_KEY_2}
+        !insertmacro ASYWL_CLEAR_OLD_UNINSTALL HKCU ${UNINSTALL_REGISTRY_KEY_2}
+      !endif
+    !endif
 !macroend
