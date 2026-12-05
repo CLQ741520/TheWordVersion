@@ -44,7 +44,7 @@ export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
       sz: 20,
     },
     alignment: {
-      horizontal: "left",
+      horizontal: "center",
       vertical: "center",
       wrapText: true,
     },
@@ -62,7 +62,7 @@ export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
       sz: 20,
     },
     alignment: {
-      horizontal: "left",
+      horizontal: "center",
       vertical: "center",
       wrapText: true,
     },
@@ -96,12 +96,9 @@ export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
     }
   }
 
-  const columnWidths = [
-    { wch: Math.max(...[header[0], ...data.map((d) => d[0])].map((s) => calculateWidth(s))) },
-    { wch: Math.max(...[header[1], ...data.map((d) => d[1])].map((s) => calculateWidth(s))) },
-    { wch: Math.max(...[header[2], ...data.map((d) => d[2])].map((s) => calculateWidth(s))) },
-  ];
-  worksheet["!cols"] = columnWidths;
+  // 字号 20 的单元格按字号比例放大列宽，保证内容完整显示
+  const columnWidths = autoColumnWidths(header, data, 20);
+  worksheet["!cols"] = columnWidths.map((wch) => ({ wch }));
 
   const rowHeights: number[] = [];
   for (let row = range.s.r; row <= range.e.r; row++) {
@@ -109,8 +106,8 @@ export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
     for (let col = range.s.c; col <= range.e.c; col++) {
       const cellAddress = XLSX.utils.encode_cell({ r: row, c: col });
       const cellValue = worksheet[cellAddress]?.v || "";
-      const cellWidth = columnWidths[col].wch || 10;
-      const lines = Math.ceil(calculateWidth(cellValue) / cellWidth);
+      const cellWidth = columnWidths[col] || 10;
+      const lines = Math.ceil((calculateWidth(cellValue) * (20 / 11)) / cellWidth);
       const height = lines * 28 + 4;
       if (height > maxHeight) {
         maxHeight = height;
@@ -130,7 +127,7 @@ export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
 export async function exportWordbookToXlsx(items: WordbookItem[]): Promise<void> {
   if (items.length === 0) return;
 
-  const header = ["单词", "音标", "中译", "学习状态", "复习次数", "答对", "答错", "下次复习", "收录时间"];
+  const header = ["单词", "音标", "中译", "学习状态", "复习次数", "答对", "答错"];
   const data = items.map((item) => [
     item.word || "",
     item.phonetic || "",
@@ -139,12 +136,10 @@ export async function exportWordbookToXlsx(items: WordbookItem[]): Promise<void>
     String(item.review_count ?? 0),
     String(item.correct_count ?? 0),
     String(item.wrong_count ?? 0),
-    item.due_at || "",
-    item.created_at || "",
   ]);
 
   const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
-  const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1:I1");
+  const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1:G1");
 
   const border = {
     top: { style: "thin" },
@@ -171,14 +166,14 @@ export async function exportWordbookToXlsx(items: WordbookItem[]): Promise<void>
         const isChinese = !isPhonetic && (col === 0 || col === 2);
         cell.s = {
           font: { name: isChinese ? "SimSun" : "Times New Roman", sz: 14 },
-          alignment: { horizontal: "left", vertical: "center", wrapText: true },
+          alignment: { horizontal: "center", vertical: "center", wrapText: true },
           border,
         };
       }
     }
   }
 
-  const widths = [14, 18, 32, 12, 10, 8, 8, 20, 20];
+  const widths = autoColumnWidths(header, data, 14);
   worksheet["!cols"] = widths.map((wch) => ({ wch }));
   const rows: number[] = [];
   for (let row = range.s.r; row <= range.e.r; row++) {
@@ -186,7 +181,7 @@ export async function exportWordbookToXlsx(items: WordbookItem[]): Promise<void>
     for (let col = range.s.c; col <= range.e.c; col++) {
       const address = XLSX.utils.encode_cell({ r: row, c: col });
       const value = worksheet[address]?.v ?? "";
-      const lines = Math.ceil(calculateWidth(value) / (widths[col] || 10));
+      const lines = Math.ceil((calculateWidth(value) * (14 / 11)) / (widths[col] || 10));
       maxHeight = Math.max(maxHeight, lines * 20 + 4);
     }
     rows.push(maxHeight);
@@ -202,17 +197,15 @@ export async function exportWordbookToXlsx(items: WordbookItem[]): Promise<void>
 export async function exportRecognitionToXlsx(items: RecognitionWordItem[]): Promise<void> {
   if (items.length === 0) return;
 
-  const header = ["单词", "音标", "中译", "来源文件", "识别时间"];
+  const header = ["单词", "音标", "中译"];
   const data = items.map((item) => [
     item.word || "",
     item.phonetic || "",
     item.translation || "",
-    item.imageName || "",
-    item.createdAt || "",
   ]);
 
   const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
-  const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1:E1");
+  const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1:C1");
 
   const border = {
     top: { style: "thin" },
@@ -234,17 +227,17 @@ export async function exportRecognitionToXlsx(items: RecognitionWordItem[]): Pro
           border,
         };
       } else {
-        // 单词、音标、时间用 Times New Roman；中译、文件名用宋体
+        // 单词、音标用 Times New Roman；中译用宋体
         cell.s = {
-          font: { name: col === 0 || col === 1 || col === 4 ? "Times New Roman" : "SimSun", sz: 14 },
-          alignment: { horizontal: "left", vertical: "center", wrapText: true },
+          font: { name: col === 0 || col === 1 ? "Times New Roman" : "SimSun", sz: 14 },
+          alignment: { horizontal: "center", vertical: "center", wrapText: true },
           border,
         };
       }
     }
   }
 
-  const widths = [20, 18, 40, 30, 20];
+  const widths = autoColumnWidths(header, data, 14);
   worksheet["!cols"] = widths.map((wch) => ({ wch }));
   const heights: number[] = [];
   for (let row = range.s.r; row <= range.e.r; row++) {
@@ -252,7 +245,7 @@ export async function exportRecognitionToXlsx(items: RecognitionWordItem[]): Pro
     for (let col = range.s.c; col <= range.e.c; col++) {
       const address = XLSX.utils.encode_cell({ r: row, c: col });
       const value = worksheet[address]?.v ?? "";
-      const lines = Math.ceil(calculateWidth(value) / (widths[col] || 10));
+      const lines = Math.ceil((calculateWidth(value) * (14 / 11)) / (widths[col] || 10));
       maxHeight = Math.max(maxHeight, lines * 20 + 4);
     }
     heights.push(maxHeight);
@@ -286,7 +279,6 @@ export async function exportClozeToXlsx(items: WordbookItem[]): Promise<void> {
   const buildSheet = (
     header: string[],
     data: (string | number)[][],
-    widths: number[],
     chineseCols: number[]
   ) => {
     const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
@@ -311,13 +303,14 @@ export async function exportClozeToXlsx(items: WordbookItem[]): Promise<void> {
               name: chineseCols.includes(col) ? "SimSun" : "Times New Roman",
               sz: 14,
             },
-            alignment: { horizontal: "left", vertical: "center", wrapText: true },
+            alignment: { horizontal: "center", vertical: "center", wrapText: true },
             border,
           };
         }
       }
     }
 
+    const widths = autoColumnWidths(header, data, 14);
     worksheet["!cols"] = widths.map((wch) => ({ wch }));
     const heights: number[] = [];
     for (let row = range.s.r; row <= range.e.r; row++) {
@@ -325,7 +318,7 @@ export async function exportClozeToXlsx(items: WordbookItem[]): Promise<void> {
       for (let col = 0; col <= lastCol; col++) {
         const address = XLSX.utils.encode_cell({ r: row, c: col });
         const value = worksheet[address]?.v ?? "";
-        const lines = Math.ceil(calculateWidth(value) / (widths[col] || 10));
+        const lines = Math.ceil((calculateWidth(value) * (14 / 11)) / (widths[col] || 10));
         maxHeight = Math.max(maxHeight, lines * 20 + 4);
       }
       heights.push(maxHeight);
@@ -353,12 +346,12 @@ export async function exportClozeToXlsx(items: WordbookItem[]): Promise<void> {
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(
     workbook,
-    buildSheet(practiceHeader, practiceData, [8, 18, 32, 22], [2]),
+    buildSheet(practiceHeader, practiceData, [2]),
     "挖空练习"
   );
   XLSX.utils.book_append_sheet(
     workbook,
-    buildSheet(answerHeader, answerData, [8, 18, 18, 32], [3]),
+    buildSheet(answerHeader, answerData, [3]),
     "答案"
   );
   await saveWorkbook(workbook, `挖空练习_${new Date().toISOString().slice(0, 10)}.xlsx`);
@@ -412,7 +405,6 @@ export async function exportStatsReportToXlsx(
   const buildSheet = (
     header: string[],
     data: (string | number)[][],
-    widths: number[],
     chineseCols: number[]
   ) => {
     const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
@@ -435,42 +427,56 @@ export async function exportStatsReportToXlsx(
               name: chineseCols.includes(col) ? "SimSun" : "Times New Roman",
               sz: 14,
             },
-            alignment: { horizontal: "left", vertical: "center", wrapText: true },
+            alignment: { horizontal: "center", vertical: "center", wrapText: true },
             border,
           };
         }
       }
     }
+    const widths = autoColumnWidths(header, data, 14);
     worksheet["!cols"] = widths.map((wch) => ({ wch }));
+    const heights: number[] = [];
+    for (let row = range.s.r; row <= range.e.r; row++) {
+      let maxHeight = 24;
+      for (let col = range.s.c; col <= range.e.c; col++) {
+        const address = XLSX.utils.encode_cell({ r: row, c: col });
+        const value = worksheet[address]?.v ?? "";
+        const lines = Math.ceil((calculateWidth(value) * (14 / 11)) / (widths[col] || 10));
+        maxHeight = Math.max(maxHeight, lines * 20 + 4);
+      }
+      heights.push(maxHeight);
+    }
+    worksheet["!rows"] = heights.map((h) => ({ hpx: h }));
     return worksheet;
   };
 
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(
     workbook,
-    buildSheet(["指标", "数值"], summaryRows, [24, 20], [0, 1]),
+    buildSheet(["指标", "数值"], summaryRows, [0, 1]),
     "学习概览"
   );
   XLSX.utils.book_append_sheet(
     workbook,
-    buildSheet(["日期", "复习/测验单词数", "新增收录数"], dailyRows, [14, 18, 14], []),
+    buildSheet(["日期", "复习/测验单词数", "新增收录数"], dailyRows, []),
     "每日学习"
   );
   XLSX.utils.book_append_sheet(
     workbook,
-    buildSheet(["单词", "音标", "中译", "错误次数"], wrongRows, [20, 18, 36, 12], [2]),
+    buildSheet(["单词", "音标", "中译", "错误次数"], wrongRows, [2]),
     "易错词"
   );
   XLSX.utils.book_append_sheet(
     workbook,
-    buildSheet(["单词", "动作", "评分", "时间"], recentRows, [20, 16, 8, 20], []),
+    buildSheet(["单词", "动作", "评分", "时间"], recentRows, []),
     "最近活动"
   );
 
   await saveWorkbook(workbook, `学习报告_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
-function calculateWidth(value: string | number): number {
+/** 估算文本显示宽度：中文字符按 2 列计算，其余按 1 列 */
+function displayWidth(value: string | number): number {
   const str = String(value);
   let width = 0;
   for (let i = 0; i < str.length; i++) {
@@ -481,5 +487,28 @@ function calculateWidth(value: string | number): number {
       width += 1;
     }
   }
-  return Math.max(width, 8);
+  return width;
+}
+
+/**
+ * 自动列宽：按表头与内容的显示宽度取每列最大值，字号大于 11 时按比例放大，
+ * 留 2 列内边距，并限制在 [10, 60] 之间，避免空列过窄、超长内容列过宽。
+ */
+function autoColumnWidths(
+  header: string[],
+  data: (string | number)[][],
+  fontSize = 11
+): number[] {
+  const fontScale = fontSize / 11;
+  return header.map((title, col) => {
+    let maxWidth = displayWidth(title);
+    for (const row of data) {
+      maxWidth = Math.max(maxWidth, displayWidth(row[col] ?? ""));
+    }
+    return Math.min(Math.max(Math.round(maxWidth * fontScale) + 2, 10), 60);
+  });
+}
+
+function calculateWidth(value: string | number): number {
+  return displayWidth(value);
 }

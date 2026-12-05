@@ -4,6 +4,9 @@ export interface WordbookItem {
   id: number;
   word: string;
   phonetic: string;
+  /** 英式音标；与美式音标不同时前端才显示发音切换 */
+  phonetic_uk?: string;
+  phonetic_us?: string;
   translation: string;
   source: string;
   status: WordbookStatus;
@@ -69,6 +72,41 @@ export interface QuizQuestion {
 export interface QuizResponse {
   questions: QuizQuestion[];
   message?: string;
+}
+
+export type QuizMode = "choice" | "spelling";
+
+/** 测验历史列表项（一次测验的汇总） */
+export interface QuizHistoryItem {
+  id: number;
+  mode: QuizMode;
+  questionCount: number;
+  answeredCount: number;
+  correctCount: number;
+  createdAt: string;
+}
+
+/** 测验历史明细中的一道题 */
+export interface QuizHistoryAnswer {
+  word: string;
+  phonetic: string;
+  translation: string;
+  type: QuizType;
+  answer: string;
+  userAnswer: string;
+  correct: boolean;
+}
+
+/** 测验历史详情（汇总 + 逐题作答） */
+export interface QuizHistoryDetail extends QuizHistoryItem {
+  items: QuizHistoryAnswer[];
+}
+
+export interface QuizHistoryResponse {
+  items: QuizHistoryItem[];
+  total: number;
+  page: number;
+  pageSize: number;
 }
 
 export interface StudyRecord {

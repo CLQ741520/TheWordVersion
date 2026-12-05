@@ -163,9 +163,15 @@ export default function QuizPage() {
     try {
       const payload = questions
         .filter((item) => responses[item.id] !== undefined)
-        .map((item) => ({ id: item.id, correct: results[item.id] === true }));
+        .map((item) => ({
+          id: item.id,
+          correct: results[item.id] === true,
+          // 看提示视为未作答，不保存具体输入
+          userAnswer: responses[item.id] === GIVE_UP ? "" : responses[item.id],
+          type: item.type,
+        }));
       if (payload.length > 0) {
-        await submitQuizResult(payload);
+        await submitQuizResult(payload, { mode: quizMode, questionCount: questions.length });
       } else {
         toast.info("本次没有作答的题目，未保存成绩");
       }
@@ -175,7 +181,7 @@ export default function QuizPage() {
       setSubmitting(false);
       setPhase("result");
     }
-  }, [questions, responses, results, submitting]);
+  }, [questions, responses, results, submitting, quizMode]);
 
   useEffect(() => {
     if (phase !== "playing") return;
@@ -226,7 +232,8 @@ export default function QuizPage() {
       </div>
       <h2>准备好开始测验了吗？</h2>
       <p>
-        在右上角选择题型和题量，确认后立即生成题目。
+        <span className="setup-desc-full">在右上角选择题型和题量，确认后立即生成题目。</span>
+        <span className="setup-desc-short">在上方选择题型和题量，确认后立即生成题目。</span>
         <br />
         测验开始后，题型与题量不可更改。
       </p>
@@ -568,9 +575,9 @@ export default function QuizPage() {
                 <button
                   type="button"
                   className="btn ghost"
-                  onClick={() => navigate("/review?mode=wrong")}
+                  onClick={() => navigate("/learn?mode=special")}
                 >
-                  去复习错题
+                  去专项复习
                 </button>
               )}
             </div>
@@ -620,7 +627,7 @@ export default function QuizPage() {
             <span className="eyebrow-dot" />
             即时检验
           </div>
-          <h1>测验</h1>
+          <h1>单词测验</h1>
           <p>选择题与挖空题分开练习，可回看上一题；交卷前请确认所有题目。</p>
         </div>
         <div className="page-actions">

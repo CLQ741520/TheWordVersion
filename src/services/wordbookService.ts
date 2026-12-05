@@ -16,6 +16,13 @@ function toErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+/** 生词本增删改后通知全局（侧栏单词数等）刷新 */
+function notifyWordbookChanged() {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("asywl:wordbook-changed"));
+  }
+}
+
 export interface WordbookQuery {
   q?: string;
   status?: WordbookStatus | "";
@@ -51,6 +58,8 @@ export async function fetchWordbookWords(): Promise<string[]> {
 export interface AddWordInput {
   word: string;
   phonetic?: string;
+  phoneticUK?: string;
+  phoneticUS?: string;
   translation?: string;
   source?: string;
 }
@@ -61,6 +70,7 @@ export async function addWordsToWordbook(
 ): Promise<AddWordbookResult> {
   try {
     const response = await axios.post(`${API_BASE}/wordbook`, { words, source });
+    notifyWordbookChanged();
     return response.data;
   } catch (error) {
     throw new Error(toErrorMessage(error, "收录到生词本失败"));
@@ -70,14 +80,15 @@ export async function addWordsToWordbook(
 export async function updateWordbookItem(
   id: number,
   patch: {
+    word?: string;
     phonetic?: string;
     translation?: string;
-    status?: WordbookStatus;
     resetProgress?: boolean;
   }
 ): Promise<WordbookItem> {
   try {
     const response = await axios.patch(`${API_BASE}/wordbook/${id}`, patch);
+    notifyWordbookChanged();
     return response.data.item;
   } catch (error) {
     throw new Error(toErrorMessage(error, "更新单词失败"));
@@ -87,6 +98,7 @@ export async function updateWordbookItem(
 export async function deleteWordbookItem(id: number): Promise<void> {
   try {
     await axios.delete(`${API_BASE}/wordbook/${id}`);
+    notifyWordbookChanged();
   } catch (error) {
     throw new Error(toErrorMessage(error, "删除单词失败"));
   }
@@ -95,6 +107,7 @@ export async function deleteWordbookItem(id: number): Promise<void> {
 export async function deleteWordbookItems(ids: number[]): Promise<void> {
   try {
     await axios.post(`${API_BASE}/wordbook/batch-delete`, { ids });
+    notifyWordbookChanged();
   } catch (error) {
     throw new Error(toErrorMessage(error, "批量删除失败"));
   }

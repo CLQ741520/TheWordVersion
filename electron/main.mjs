@@ -8,6 +8,8 @@ import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import crypto from 'node:crypto';
 
+import * as updater from './updater.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$/;
 
@@ -162,6 +164,8 @@ async function startServer() {
   process.env.HOST = '127.0.0.1';
   process.env.NODE_ENV = 'production';
   process.env.SQLITE_DB_PATH = path.join(dataDir, 'word_app.db');
+  // 供内置服务的 /api/health 回报版本号（浏览器模式也在用）
+  process.env.APP_VERSION = app.getVersion();
 
   // electron-dist/server.mjs 由 scripts/build-electron-server.mjs 生成
   const serverFile = path.join(__dirname, '..', 'electron-dist', 'server.mjs');
@@ -186,6 +190,7 @@ function createWindow() {
     backgroundColor: '#ffffff',
     ...(fs.existsSync(devIcon) ? { icon: devIcon } : {}),
     webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -239,6 +244,9 @@ app.whenReady().then(async () => {
         callback({ requestHeaders: headers });
       }
     );
+
+    // 注册版本推送 IPC / 启动检查（必须在窗口加载前完成）
+    updater.init();
 
     createWindow();
   } catch (error) {

@@ -31,6 +31,7 @@ interface GoalLock {
 }
 
 const GOAL_PRESETS = [20, 30, 50, 100];
+const WRONG_LIMITS = [10, 20, 50] as const;
 const DOW_LABELS = ["一", "二", "三", "四", "五", "六", "日"];
 const TREND_DAYS = 14;
 const DONUT_R = 46;
@@ -94,6 +95,12 @@ export default function StatsPage() {
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
 
+  // 易错词 Top 档位（10/20/50），本地记忆；非法值回退 10
+  const [wrongLimitStored, setWrongLimit] = useLocalStorage<number>("asywl:wrong-limit", 10);
+  const wrongLimit = (WRONG_LIMITS as readonly number[]).includes(wrongLimitStored)
+    ? wrongLimitStored
+    : 10;
+
   const [dailyGoal, setDailyGoal] = useLocalStorage<number>("theword:daily-goal", 20);
   // 记录每日目标最近一次修改的北京时间日期，用于「每天只能改一次」的锁定
   const [goalLastChange, setGoalLastChange] = useLocalStorage<GoalLock | null>(
@@ -112,28 +119,40 @@ export default function StatsPage() {
   const [accent] = useLocalStorage<Accent>("asywl:accent", "US");
   const speakable = useMemo(() => canSpeak(), []);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [statsResult, activityResult] = await Promise.allSettled([
-        fetchStats(),
-        fetchActivity(730),
-      ]);
-      if (statsResult.status === "rejected") throw statsResult.reason;
-      setStats(statsResult.value);
-      if (activityResult.status === "fulfilled") {
-        setActivity(activityResult.value);
+  const load = useCallback(
+    async (limit: number, options: { silent?: boolean } = {}) => {
+      if (!options.silent) setLoading(true);
+      try {
+        const [statsResult, activityResult] = await Promise.allSettled([
+          fetchStats(limit),
+          fetchActivity(730),
+        ]);
+        if (statsResult.status === "rejected") throw statsResult.reason;
+        setStats(statsResult.value);
+        if (activityResult.status === "fulfilled") {
+          setActivity(activityResult.value);
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "获取学习统计失败");
+      } finally {
+        if (!options.silent) setLoading(false);
       }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "获取学习统计失败");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void load(wrongLimit);
+    // 只在挂载时加载；切换易错词档位由 changeWrongLimit 静默刷新
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /** 切换易错词 Top 档位：静默重新拉取，避免整页 loading 闪烁 */
+  const changeWrongLimit = (limit: number) => {
+    if (limit === wrongLimit) return;
+    setWrongLimit(limit);
+    void load(limit, { silent: true });
+  };
 
   // 进页面时取一次服务器北京时间；失败则保持空值，修改目标时会再次请求并提示
   useEffect(() => {
@@ -295,7 +314,12 @@ export default function StatsPage() {
           )}
           导出报告
         </button>
-        <button type="button" className="btn ghost" disabled={loading} onClick={() => void load()}>
+        <button
+          type="button"
+          className="btn ghost"
+          disabled={loading}
+          onClick={() => void load(wrongLimit)}
+        >
           <RefreshCw className="icon" strokeWidth={1.8} />
           刷新
         </button>
@@ -329,7 +353,7 @@ export default function StatsPage() {
             type="button"
             className="btn primary"
             style={{ margin: "14px auto 0" }}
-            onClick={() => void load()}
+            onClick={() => void load(wrongLimit)}
           >
             重试
           </button>
@@ -799,14 +823,27 @@ export default function StatsPage() {
         <div className="panel wrong-panel">
           <div className="panel-head">
             <div>
-              <h3>易错词 Top 10</h3>
-              <p>错误次数最多的单词</p>
+              <h3>易错词 Top {wrongLimit}</h3>
+              <p>错误次数排行</p>
             </div>
-            {stats.topWrongWords.length > 0 && (
-              <Link className="btn ghost" to="/review?mode=wrong">
+            <div className="wrong-controls">
+              <div className="segmented sm" role="group" aria-label="易错词数量">
+                {WRONG_LIMITS.map((limit) => (
+                  <button
+                    key={limit}
+                    type="button"
+                    className={wrongLimit === limit ? "active" : ""}
+                    onClick={() => changeWrongLimit(limit)}
+                  >
+                    {limit}
+                  </button>
+                ))}
+              </div>
+              {/* 专项复习入口常驻（无可复习词时也显示），链接到单词学习的专项复习 tab */}
+              <Link className="btn ghost sm" to="/learn?mode=special">
                 专项复习
               </Link>
-            )}
+            </div>
           </div>
           <div className="wrong-list scroll-y">
             {stats.topWrongWords.length === 0 ? (
@@ -843,7 +880,7 @@ export default function StatsPage() {
               <p>你的学习时间线</p>
             </div>
           </div>
-          <div className="activity-list">
+          <div className="activity-list scroll-y">
             {stats.recentRecords.length === 0 ? (
               <div className="wrong-empty">暂无学习记录</div>
             ) : (

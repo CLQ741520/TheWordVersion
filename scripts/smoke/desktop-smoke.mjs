@@ -200,10 +200,11 @@ try {
   console.log('[1/5] 页面导航');
   const pages = [
     { path: '/', title: '单词识别' },
-    { path: '/history', title: '识别历史' },
+    { path: '/history', title: '历史记录' },
     { path: '/wordbook', title: '生词本' },
-    { path: '/review', title: '复习' },
-    { path: '/read', title: '跟读测验' },
+    // 旧「复习」路由兼容跳转到「单词学习」
+    { path: '/review', title: '单词学习' },
+    { path: '/read', title: '单词跟读' },
     { path: '/quiz', title: '测验' },
     { path: '/stats', title: '学习统计' },
     { path: '/settings', title: '设置' },

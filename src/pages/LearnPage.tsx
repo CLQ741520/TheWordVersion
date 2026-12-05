@@ -44,12 +44,64 @@ const QUALITY_OPTIONS: {
   { quality: 2, label: "认识", className: "easy", key: "3" },
 ];
 
-export default function ReviewPage() {
+type LearnTab = "learn" | "special";
+
+const TAB_LABELS: Record<LearnTab, string> = {
+  learn: "生词本学习",
+  special: "专项复习",
+};
+
+const TAB_TEXT: Record<
+  LearnTab,
+  {
+    eyebrow: string;
+    description: string;
+    progressLabel: string;
+    emptyEyebrow: string;
+    emptyTitle: string;
+    doneTitle: string;
+    doneDescription: (count: number, accuracy: string) => string;
+    answeredLabel: string;
+  }
+> = {
+  learn: {
+    eyebrow: "间隔重复",
+    description: "学习到期单词：点击卡片查看释义，根据记忆程度评分，系统会自动安排下一次复习。",
+    progressLabel: "今日学习进度",
+    emptyEyebrow: "今日完成",
+    emptyTitle: "暂无到期单词",
+    doneTitle: "本轮学习完成",
+    doneDescription: (count, accuracy) =>
+      `你学习了 ${count} 个单词，认识率 ${accuracy}。`,
+    answeredLabel: "已学习",
+  },
+  special: {
+    eyebrow: "错词强化",
+    description: "针对测验答错的单词进行强化复习，评分后系统会重新安排复习时间。",
+    progressLabel: "专项复习进度",
+    emptyEyebrow: "错词强化",
+    emptyTitle: "暂无错词",
+    doneTitle: "本轮专项复习完成",
+    doneDescription: (count, accuracy) =>
+      `你复习了 ${count} 个错词，认识率 ${accuracy}。`,
+    answeredLabel: "已复习",
+  },
+};
+
+export default function LearnPage() {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const mode: ReviewQueueMode = searchParams.get("mode") === "wrong" ? "wrong" : "due";
+  const [searchParams, setSearchParams] = useSearchParams();
+  // 兼容旧参数 mode=wrong（原复习页错词模式）
+  const tab: LearnTab =
+    searchParams.get("mode") === "special" || searchParams.get("mode") === "wrong"
+      ? "special"
+      : "learn";
+  const queueMode: ReviewQueueMode = tab === "special" ? "wrong" : "due";
+  const copy = TAB_TEXT[tab];
 
   const [loading, setLoading] = useState(true);
+  // 接口通常几百毫秒内返回；加载提示延迟出现，避免快速加载时文字一闪而过
+  const [showLoading, setShowLoading] = useState(false);
   const [queue, setQueue] = useState<WordbookItem[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [index, setIndex] = useState(0);
@@ -64,10 +116,19 @@ export default function ReviewPage() {
   const [accent, setAccent] = useState<Accent>(globalAccent);
   const speakable = useMemo(() => canSpeak(), []);
 
+  const switchTab = (next: LearnTab) => {
+    if (next === tab) return;
+    // 保留 URL 上的其他参数（如桌面版注入的 asywl-client-id）
+    const params = new URLSearchParams(searchParams);
+    params.delete("mode");
+    if (next === "special") params.set("mode", "special");
+    setSearchParams(params, { replace: true });
+  };
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await fetchReviewQueue(50, mode);
+      const result = await fetchReviewQueue(50, queueMode);
       setQueue(result.items);
       setTotalCount(result.totalCount);
       setIndex(0);
@@ -76,15 +137,24 @@ export default function ReviewPage() {
       setStreak(0);
       setLastFeedback(null);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "获取复习队列失败");
+      toast.error(error instanceof Error ? error.message : "获取学习队列失败");
     } finally {
       setLoading(false);
     }
-  }, [mode]);
+  }, [queueMode]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!loading) {
+      setShowLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoading(true), 400);
+    return () => window.clearTimeout(timer);
+  }, [loading]);
 
   useEffect(() => {
     fetchStats()
@@ -94,6 +164,15 @@ export default function ReviewPage() {
 
   const finished = index >= queue.length;
   const current = finished ? null : queue[index];
+  const phoneticUK = current?.phonetic_uk || "";
+  const phoneticUS = current?.phonetic_us || "";
+  // 只有英美音标都存在且不同时才值得提供切换
+  const hasAccentChoice = Boolean(phoneticUK && phoneticUS && phoneticUK !== phoneticUS);
+  const shownPhonetic = hasAccentChoice
+    ? accent === "UK"
+      ? phoneticUK
+      : phoneticUS
+    : current?.phonetic ?? "";
   const answered = tally.known + tally.fuzzy + tally.forgot;
   const sessionAcc = answered > 0 ? Math.round((tally.known / answered) * 100) : null;
   const progress = queue.length > 0 ? (Math.min(index, queue.length) / queue.length) * 100 : 0;
@@ -154,16 +233,72 @@ export default function ReviewPage() {
     speakWord(current.word, accent);
   };
 
+  const tabsBar = (
+    <div className="history-tabs segmented" role="tablist" aria-label="单词学习模式">
+      {(Object.keys(TAB_LABELS) as LearnTab[]).map((value) => (
+        <button
+          key={value}
+          type="button"
+          role="tab"
+          aria-selected={tab === value}
+          className={tab === value ? "active" : ""}
+          onClick={() => switchTab(value)}
+        >
+          {TAB_LABELS[value]}
+        </button>
+      ))}
+    </div>
+  );
+
+  const pageHead = (
+    <div className="page-head">
+      <div className="page-head-text">
+        <div className="eyebrow">
+          <span className="eyebrow-dot" />
+          {copy.eyebrow}
+        </div>
+        <h1>单词学习</h1>
+        <p>{copy.description}</p>
+      </div>
+      {!loading && queue.length > 0 && (
+        <div className="page-actions">
+          <button type="button" className="btn ghost" onClick={() => void load()}>
+            <RotateCcw className="icon" strokeWidth={1.8} />
+            重新排序
+          </button>
+          <button type="button" className="btn primary" onClick={() => void load()}>
+            <Play className="icon" strokeWidth={1.8} />
+            开始新一轮
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
   if (loading) {
     return (
       <section className="view active">
-        <div className="review-complete">
-          <div className="complete-card">
-            <div className="complete-icon">
-              <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+        {pageHead}
+        {tabsBar}
+        <div className="review-layout">
+          <div className="review-stage">
+            <div className="review-progress-head">
+              <span>{copy.progressLabel}</span>
+              <strong>— / —</strong>
             </div>
-            <h2>正在加载复习队列…</h2>
-            <p>请稍候，正在从生词本中挑选到期单词。</p>
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: "0%" }} />
+            </div>
+            <div className="flashcard-wrap">
+              <div className="flash-skeleton" aria-busy="true">
+                {showLoading && (
+                  <div className="flash-skeleton-hint">
+                    <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                    正在加载学习队列…
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -172,23 +307,16 @@ export default function ReviewPage() {
 
   if (queue.length === 0) {
     const emptyDesc =
-      mode === "wrong"
+      tab === "special"
         ? "先去做一组测验，答错的单词会自动进入这里。"
         : totalCount === 0
           ? "生词本还是空的，先去识别页面收录一些单词吧。"
-          : "所有单词都在计划中，等下次到期后再来复习即可。";
+          : "所有单词都在计划中，等下次到期后再来学习即可。";
+    const goRecognize = totalCount === 0 && tab === "learn";
     return (
       <section className="view active">
-        <div className="page-head">
-          <div className="page-head-text">
-            <div className="eyebrow">
-              <span className="eyebrow-dot" />
-              间隔重复
-            </div>
-            <h1>{mode === "wrong" ? "错词专项复习" : "复习"}</h1>
-            <p>点击卡片查看释义，根据记忆程度评分，系统会自动安排下一次复习。</p>
-          </div>
-        </div>
+        {pageHead}
+        {tabsBar}
         <div className="review-complete">
           <div className="complete-card">
             <div className="complete-icon">
@@ -196,9 +324,9 @@ export default function ReviewPage() {
             </div>
             <div className="eyebrow">
               <span className="eyebrow-dot" />
-              {mode === "wrong" ? "错词强化" : "今日完成"}
+              {copy.emptyEyebrow}
             </div>
-            <h2>{mode === "wrong" ? "暂无错词" : "暂无到期单词"}</h2>
+            <h2>{copy.emptyTitle}</h2>
             <p>{emptyDesc}</p>
             <div className="complete-actions">
               <button type="button" className="btn ghost" onClick={() => navigate("/wordbook")}>
@@ -208,9 +336,9 @@ export default function ReviewPage() {
               <button
                 type="button"
                 className="btn primary"
-                onClick={() => navigate(totalCount === 0 && mode === "due" ? "/" : "/quiz")}
+                onClick={() => navigate(goRecognize ? "/" : "/quiz")}
               >
-                {totalCount === 0 && mode === "due" ? "去识别单词" : "去测验"}
+                {goRecognize ? "去识别单词" : "去测验"}
               </button>
             </div>
           </div>
@@ -220,20 +348,19 @@ export default function ReviewPage() {
   }
 
   if (finished || !current) {
-    const acc = answered > 0 ? Math.round((tally.known / answered) * 100) : 0;
+    const acc = answered > 0 ? `${Math.round((tally.known / answered) * 100)}%` : "—";
     return (
       <section className="view active">
+        {pageHead}
+        {tabsBar}
         <div className="review-complete">
           <div className="complete-card">
             <div className="complete-icon">
               <Trophy className="icon" strokeWidth={1.8} />
             </div>
             <div className="eyebrow">本轮完成</div>
-            <h2>今天的复习完成了</h2>
-            <p>
-              你复习了 <strong>{queue.length}</strong> 个单词，正确率{" "}
-              <strong>{answered > 0 ? `${acc}%` : "—"}</strong>。
-            </p>
+            <h2>{copy.doneTitle}</h2>
+            <p>{copy.doneDescription(queue.length, acc)}</p>
             <div className="complete-actions">
               <button type="button" className="btn primary" onClick={() => void load()}>
                 <RotateCcw className="icon" strokeWidth={1.8} />
@@ -253,31 +380,13 @@ export default function ReviewPage() {
 
   return (
     <section className="view active">
-      <div className="page-head">
-        <div className="page-head-text">
-          <div className="eyebrow">
-            <span className="eyebrow-dot" />
-            间隔重复
-          </div>
-          <h1>{mode === "wrong" ? "错词专项复习" : "复习"}</h1>
-          <p>点击卡片查看释义，根据记忆程度评分，系统会自动安排下一次复习。</p>
-        </div>
-        <div className="page-actions">
-          <button type="button" className="btn ghost" onClick={() => void load()}>
-            <RotateCcw className="icon" strokeWidth={1.8} />
-            重新排序
-          </button>
-          <button type="button" className="btn primary" onClick={() => void load()}>
-            <Play className="icon" strokeWidth={1.8} />
-            开始新一轮
-          </button>
-        </div>
-      </div>
+      {pageHead}
+      {tabsBar}
 
       <div className="review-layout">
         <div className="review-stage">
           <div className="review-progress-head">
-            <span>今日复习进度</span>
+            <span>{copy.progressLabel}</span>
             <strong>
               {Math.min(index, queue.length)} / {queue.length}
             </strong>
@@ -301,13 +410,21 @@ export default function ReviewPage() {
               }}
             >
               <div className="flash-face flash-front">
-                <div className="flash-tag">{due.overdue ? "已到期 · 需要复习" : "计划复习"}</div>
+                <div className="flash-tag">
+                  {tab === "special"
+                    ? due.overdue
+                      ? "错词 · 需要强化"
+                      : "错词复习"
+                    : due.overdue
+                      ? "已到期 · 需要学习"
+                      : "计划学习"}
+                </div>
                 <div className="flash-word">{current.word}</div>
                 <div className="phonetic-row">
-                  {current.phonetic && (
-                    <span className="phonetic-text">{current.phonetic}</span>
+                  {shownPhonetic && (
+                    <span className="phonetic-text">{shownPhonetic}</span>
                   )}
-                  {current.phonetic && (
+                  {hasAccentChoice && (
                     <div className="accent-toggle" onClick={(event) => event.stopPropagation()}>
                       {(["US", "UK"] as Accent[]).map((value) => (
                         <button
@@ -398,15 +515,15 @@ export default function ReviewPage() {
             </div>
             <div className="session-stats">
               <div className="session-stat">
-                <span>已复习</span>
+                <span>{copy.answeredLabel}</span>
                 <strong>{Math.min(index, queue.length)}</strong>
               </div>
               <div className="session-stat">
-                <span>正确率</span>
+                <span>认识率</span>
                 <strong>{sessionAcc === null ? "—" : `${sessionAcc}%`}</strong>
               </div>
               <div className="session-stat">
-                <span>连续答对</span>
+                <span>连续认识</span>
                 <strong>{streak}</strong>
               </div>
             </div>
@@ -442,17 +559,17 @@ export default function ReviewPage() {
             <div>
               <strong>
                 {streakDays === null
-                  ? "坚持每日复习"
+                  ? "坚持每日学习"
                   : streakDays > 0
                     ? `连续学习 ${streakDays} 天`
                     : "今天开始学习"}
               </strong>
               <p>
                 {streakDays === null
-                  ? "每天完成到期复习，间隔重复会帮你把单词记得更牢。"
+                  ? "每天完成到期学习，间隔重复会帮你把单词记得更牢。"
                   : streakDays > 0
                     ? "保持节奏，连续天数会记录在统计页。"
-                    : "完成今天的复习，连续学习天数就从今天开始计算。"}
+                    : "完成今天的学习，连续学习天数就从今天开始计算。"}
               </p>
             </div>
           </div>

@@ -102,7 +102,6 @@ export default function WordbookPage() {
     word: "",
     phonetic: "",
     translation: "",
-    status: "learning" as WordbookStatus,
     resetProgress: false,
   });
   const [saving, setSaving] = useState(false);
@@ -184,7 +183,7 @@ export default function WordbookPage() {
 
   const openCreate = () => {
     setEditing(null);
-    setForm({ word: "", phonetic: "", translation: "", status: "learning", resetProgress: false });
+    setForm({ word: "", phonetic: "", translation: "", resetProgress: false });
     setDialogOpen(true);
   };
 
@@ -194,7 +193,6 @@ export default function WordbookPage() {
       word: item.word,
       phonetic: item.phonetic,
       translation: item.translation,
-      status: item.status,
       resetProgress: false,
     });
     setDialogOpen(true);
@@ -209,9 +207,9 @@ export default function WordbookPage() {
     try {
       if (editing) {
         await updateWordbookItem(editing.id, {
+          word: form.word.trim(),
           phonetic: form.phonetic.trim(),
           translation: form.translation.trim(),
-          status: form.status,
           resetProgress: form.resetProgress,
         });
         toast.success(form.resetProgress ? "单词已更新并重置复习进度" : "单词已更新");
@@ -367,10 +365,10 @@ export default function WordbookPage() {
           <h1>生词本</h1>
           <p>管理所有收录的单词，按掌握程度筛选，并安排下一次复习。</p>
         </div>
-        <div className="page-actions">
-          <button type="button" className="btn ghost" onClick={() => navigate("/review")}>
+        <div className="page-actions page-actions-grid">
+          <button type="button" className="btn ghost" onClick={() => navigate("/learn")}>
             <Sparkles className="icon" strokeWidth={1.8} />
-            去复习
+            去学习
           </button>
           <button
             type="button"
@@ -522,7 +520,17 @@ export default function WordbookPage() {
                 const due = formatDue(item.due_at);
                 const accuracy = accuracyOf(item);
                 const accent = accentOf(item);
-                const hasPhonetic = Boolean(item.phonetic);
+                const phoneticUK = item.phonetic_uk || "";
+                const phoneticUS = item.phonetic_us || "";
+                // 只有英美音标都存在且不同时才值得提供切换
+                const hasAccentChoice = Boolean(
+                  phoneticUK && phoneticUS && phoneticUK !== phoneticUS
+                );
+                const shownPhonetic = hasAccentChoice
+                  ? accent === "UK"
+                    ? phoneticUK
+                    : phoneticUS
+                  : item.phonetic;
                 return (
                   <tr key={item.id}>
                     <td className="check-col">
@@ -537,8 +545,8 @@ export default function WordbookPage() {
                       <div className="word-cell">
                         <strong>{item.word}</strong>
                         <div className="phonetic-row tight">
-                          {hasPhonetic && <span className="phonetic-text">{item.phonetic}</span>}
-                          {hasPhonetic && (
+                          {shownPhonetic && <span className="phonetic-text">{shownPhonetic}</span>}
+                          {hasAccentChoice && (
                             <div className="accent-toggle" aria-label="选择发音口音">
                               {(["US", "UK"] as Accent[]).map((value) => (
                                 <button
@@ -714,8 +722,8 @@ export default function WordbookPage() {
             <DialogTitle>{editing ? "编辑单词" : "新增单词"}</DialogTitle>
             <DialogDescription>
               {editing
-                ? "修改音标、释义或学习状态后保存；也可重置复习进度。"
-                : "手动添加单词，音标和释义留空时会自动联网查询。"}
+                ? "修改单词、音标或释义后保存；学习状态由学习情况自动维护，也可重置复习进度。"
+                : "手动添加单词，音标和释义留空时会自动联网查询；新单词默认处于学习中。"}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -728,7 +736,6 @@ export default function WordbookPage() {
                 value={form.word}
                 onChange={(event) => setForm((prev) => ({ ...prev, word: event.target.value }))}
                 placeholder="例如：apple"
-                disabled={Boolean(editing)}
               />
             </div>
             <div className="space-y-1.5">
@@ -761,25 +768,15 @@ export default function WordbookPage() {
             {editing && (
               <>
                 <div className="space-y-1.5">
-                  <label htmlFor="status-input" className="text-sm font-medium">
-                    学习状态
-                  </label>
-                  <select
-                    id="status-input"
-                    value={form.status}
-                    onChange={(event) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        status: event.target.value as WordbookStatus,
-                      }))
-                    }
-                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  <span className="text-sm font-medium">学习状态</span>
+                  <div
+                    id="status-readonly"
+                    className="flex h-9 w-full items-center rounded-md border border-input bg-muted/50 px-3 text-sm text-muted-foreground"
                   >
-                    <option value="learning">学习中</option>
-                    <option value="mastered">已掌握</option>
-                  </select>
+                    {editing.status === "mastered" ? "已掌握" : "学习中"}
+                  </div>
                   <p className="text-xs text-muted-foreground">
-                    状态仅作标记，不会改变下次复习时间。
+                    学习状态由学习情况自动更新：复习连续认识 3 次后标记为已掌握；忘记或测验答错会自动回到学习中。
                   </p>
                 </div>
                 <label className="flex items-start gap-2 rounded-md border p-3 text-sm">

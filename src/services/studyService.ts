@@ -3,6 +3,9 @@ import axios from "axios";
 import { API_BASE } from "@/services/config";
 import type {
   ActivityResponse,
+  QuizHistoryDetail,
+  QuizHistoryResponse,
+  QuizMode,
   QuizResponse,
   ReviewNextState,
   ReviewQuality,
@@ -65,18 +68,46 @@ export async function fetchQuiz(
 }
 
 export async function submitQuizResult(
-  results: { id: number; correct: boolean }[]
+  results: { id: number; correct: boolean; userAnswer?: string; type?: string }[],
+  meta?: { mode: QuizMode; questionCount: number }
 ): Promise<void> {
   try {
-    await axios.post(`${API_BASE}/quiz/result`, { results });
+    await axios.post(`${API_BASE}/quiz/result`, {
+      results,
+      mode: meta?.mode,
+      questionCount: meta?.questionCount,
+    });
   } catch (error) {
     throw new Error(toErrorMessage(error, "保存测验结果失败"));
   }
 }
 
-export async function fetchStats(): Promise<StatsResponse> {
+/** 分页获取测验历史（按时间倒序） */
+export async function fetchQuizHistory(page = 1, pageSize = 15): Promise<QuizHistoryResponse> {
   try {
-    const response = await axios.get(`${API_BASE}/stats`);
+    const response = await axios.get(`${API_BASE}/quiz/history`, { params: { page, pageSize } });
+    return response.data;
+  } catch (error) {
+    throw new Error(toErrorMessage(error, "获取测验历史失败"));
+  }
+}
+
+/** 获取一次测验的逐题作答明细 */
+export async function fetchQuizHistoryDetail(id: number): Promise<QuizHistoryDetail> {
+  try {
+    const response = await axios.get(`${API_BASE}/quiz/history/${id}`);
+    return response.data;
+  } catch (error) {
+    throw new Error(toErrorMessage(error, "获取测验详情失败"));
+  }
+}
+
+/** 获取学习统计；limit 控制易错词 Top 条数（服务端只接受 10/20/50），不传默认 10 */
+export async function fetchStats(limit?: number): Promise<StatsResponse> {
+  try {
+    const response = await axios.get(`${API_BASE}/stats`, {
+      params: limit ? { limit } : undefined,
+    });
     return response.data;
   } catch (error) {
     throw new Error(toErrorMessage(error, "获取学习统计失败"));

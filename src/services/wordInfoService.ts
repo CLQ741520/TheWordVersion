@@ -6,6 +6,9 @@ export interface WordInfo {
   id?: number;
   word: string;
   phonetic: string;
+  /** 英式音标；与美式音标不同时前端才显示发音切换 */
+  phoneticUK?: string;
+  phoneticUS?: string;
   translation: string;
   created_at?: Date;
 }

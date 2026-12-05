@@ -8,7 +8,6 @@ import {
   FileText,
   History,
   Image as ImageIcon,
-  Keyboard,
   Loader2,
   Plus,
   ScanLine,
@@ -95,6 +94,33 @@ export const WordOcrPage: React.FC = () => {
     []
   );
 
+  // 「识别结果」高度跟随左侧「最近识别」面板，使两栏底部齐平
+  const ocrMainRef = useRef<HTMLDivElement>(null);
+  const ocrSideRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const main = ocrMainRef.current;
+    const side = ocrSideRef.current;
+    if (!main || !side) return;
+    const syncSideHeight = () => {
+      // 窄屏为上下排列，高度继续交给 CSS 媒体查询控制
+      if (window.matchMedia("(max-width: 1080px)").matches) {
+        side.style.height = "";
+        return;
+      }
+      side.style.height = `${main.offsetHeight}px`;
+    };
+    const observer = new ResizeObserver(syncSideHeight);
+    observer.observe(main);
+    window.addEventListener("resize", syncSideHeight);
+    syncSideHeight();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", syncSideHeight);
+      side.style.height = "";
+    };
+  }, []);
+
   const loadRecent = useCallback(() => {
     fetchRecognitionRecords({ pageSize: 3 })
       .then((response) => setRecentRecords(response.items))
@@ -117,7 +143,7 @@ export const WordOcrPage: React.FC = () => {
 
   useEffect(() => {
     fetchWordbookWords()
-      .then((words) => setExistingWords(new Set(words.map((word) => word.toLowerCase()))))
+      .then((words) => setExistingWords(new Set(words)))
       .catch(() => {
         // 生词本标记失败不影响识别主流程
       });
@@ -186,29 +212,6 @@ export const WordOcrPage: React.FC = () => {
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [acceptFiles]);
-
-  const pasteFromClipboard = useCallback(async () => {
-    try {
-      const clipboard = navigator.clipboard;
-      if (!clipboard || typeof clipboard.read !== "function") {
-        toast.info("当前环境不支持读取剪贴板，请直接按 Ctrl + V 粘贴截图");
-        return;
-      }
-      const items = await clipboard.read();
-      for (const item of items) {
-        const type = item.types.find((value) => value.startsWith("image/"));
-        if (!type) continue;
-        const blob = await item.getType(type);
-        const extension = type.split("/")[1] || "png";
-        const file = new File([blob], `clipboard-${Date.now()}.${extension}`, { type });
-        acceptFiles([file]);
-        return;
-      }
-      toast.info("剪贴板中没有图片，请先复制截图后再试");
-    } catch {
-      toast.info("无法读取剪贴板，请直接按 Ctrl + V 粘贴截图");
-    }
   }, [acceptFiles]);
 
   const removeFile = useCallback((id: string) => {
@@ -282,11 +285,11 @@ export const WordOcrPage: React.FC = () => {
       const originalMeanings = new Map<string, string>();
       for (const word of allWords) {
         if (!word.translation) continue;
-        const key = word.text.toLowerCase();
+        const key = word.text;
         if (!originalMeanings.has(key)) originalMeanings.set(key, word.translation);
       }
       const mergedInfos = wordInfos.map((info) => {
-        const original = originalMeanings.get(info.word.toLowerCase());
+        const original = originalMeanings.get(info.word);
         return original ? { ...info, translation: original } : info;
       });
 
@@ -294,7 +297,7 @@ export const WordOcrPage: React.FC = () => {
       setSelectedWords(
         new Set(
           mergedInfos
-            .filter((info) => !existingWords.has(info.word.toLowerCase()))
+            .filter((info) => !existingWords.has(info.word))
             .map((info) => info.word)
         )
       );
@@ -332,12 +335,14 @@ export const WordOcrPage: React.FC = () => {
         }
         const infos = await fetchWordInfo(detail.words.map((item) => item.word));
         const merged = new Map<string, WordInfo>();
-        for (const info of infos) merged.set(info.word.toLowerCase(), info);
+        for (const info of infos) merged.set(info.word, info);
         const words = detail.words.map((item) => {
-          const info = merged.get(item.word.toLowerCase());
+          const info = merged.get(item.word);
           return {
             word: item.word,
             phonetic: info?.phonetic ?? "",
+            phoneticUK: info?.phoneticUK ?? "",
+            phoneticUS: info?.phoneticUS ?? "",
             translation: info?.translation ?? "",
           } as WordInfo;
         });
@@ -345,7 +350,7 @@ export const WordOcrPage: React.FC = () => {
         setExistingWords((prev) => {
           const next = new Set(prev);
           for (const item of detail.words) {
-            if (item.inWordbook) next.add(item.word.toLowerCase());
+            if (item.inWordbook) next.add(item.word);
           }
           return next;
         });
@@ -354,7 +359,7 @@ export const WordOcrPage: React.FC = () => {
         setSelectedWords(
           new Set(
             words
-              .filter((item) => !existingWords.has(item.word.toLowerCase()))
+              .filter((item) => !existingWords.has(item.word))
               .map((item) => item.word)
           )
         );
@@ -370,7 +375,7 @@ export const WordOcrPage: React.FC = () => {
   const selectableWords = useMemo(
     () =>
       results
-        .filter((item) => !existingWords.has(item.word.toLowerCase()))
+        .filter((item) => !existingWords.has(item.word))
         .map((item) => item.word),
     [results, existingWords]
   );
@@ -406,6 +411,8 @@ export const WordOcrPage: React.FC = () => {
           items.map((item) => ({
             word: item.word,
             phonetic: item.phonetic,
+            phoneticUK: item.phoneticUK,
+            phoneticUS: item.phoneticUS,
             translation: item.translation,
           })),
           "ocr"
@@ -418,7 +425,7 @@ export const WordOcrPage: React.FC = () => {
         }
         setExistingWords((prev) => {
           const next = new Set(prev);
-          for (const item of items) next.add(item.word.toLowerCase());
+          for (const item of items) next.add(item.word);
           return next;
         });
         setSelectedWords((prev) => {
@@ -442,7 +449,7 @@ export const WordOcrPage: React.FC = () => {
   }, [results, selectedWords, addItems]);
 
   const handleAddAll = useCallback(() => {
-    const items = results.filter((item) => !existingWords.has(item.word.toLowerCase()));
+    const items = results.filter((item) => !existingWords.has(item.word));
     void addItems(items);
   }, [results, existingWords, addItems]);
 
@@ -479,19 +486,26 @@ export const WordOcrPage: React.FC = () => {
 
   return (
     <section className="view active">
-      <div className="page-head">
-        <div className="page-head-text">
-          <div className="eyebrow">
-            <span className="eyebrow-dot" />
-            扫描 · 提取 · 入库
+      <div className="page-head ocr-head">
+        <div className="page-head-text ocr-head-text">
+          <div className="ocr-head-title">
+            <div className="eyebrow">
+              <span className="eyebrow-dot" />
+              扫描 · 提取 · 入库
+            </div>
+            <h1>单词识别</h1>
           </div>
-          <h1>单词识别</h1>
-          <p>上传照片、截图或粘贴剪贴板内容，自动提取单词并生成可复习的卡片。</p>
+          <p>
+            <span className="ocr-desc-full">
+              上传照片、截图或粘贴剪贴板内容，自动提取单词并生成可复习的卡片。
+            </span>
+            <span className="ocr-desc-short">上传照片或截图，自动识别单词</span>
+          </p>
         </div>
         <div className="page-actions">
           <button type="button" className="btn ghost" onClick={() => navigate("/history")}>
             <History className="icon" strokeWidth={1.8} />
-            识别历史
+            历史记录
           </button>
           <button
             type="button"
@@ -521,7 +535,19 @@ export const WordOcrPage: React.FC = () => {
             </strong>
           </div>
         </div>
-        <div className="mini-stat">
+        <div
+          className="mini-stat clickable"
+          role="button"
+          tabIndex={0}
+          title="开始学习"
+          onClick={() => navigate("/learn")}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              navigate("/learn");
+            }
+          }}
+        >
           <div className="mini-icon amber">
             <Sparkles className="icon" strokeWidth={1.8} />
           </div>
@@ -532,7 +558,19 @@ export const WordOcrPage: React.FC = () => {
             </strong>
           </div>
         </div>
-        <div className="mini-stat">
+        <div
+          className="mini-stat clickable"
+          role="button"
+          tabIndex={0}
+          title="打开生词本"
+          onClick={() => navigate("/wordbook")}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              navigate("/wordbook");
+            }
+          }}
+        >
           <div className="mini-icon teal">
             <BookOpen className="icon" strokeWidth={1.8} />
           </div>
@@ -546,7 +584,7 @@ export const WordOcrPage: React.FC = () => {
       </div>
 
       <div className="ocr-grid">
-        <div className="ocr-main">
+        <div className="ocr-main" ref={ocrMainRef}>
           <div
             {...getRootProps()}
             className={`dropzone${isDragActive ? " dragover" : ""}${isRecognizing ? " scanning" : ""}`}
@@ -609,17 +647,6 @@ export const WordOcrPage: React.FC = () => {
                   ? "识别中…"
                   : `开始识别${files.length > 0 ? `（${files.length}）` : ""}`}
               </button>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void pasteFromClipboard();
-                }}
-              >
-                <Keyboard className="icon" strokeWidth={1.8} />
-                从剪贴板粘贴
-              </button>
             </div>
             <div className="drop-hint">
               <kbd>Ctrl</kbd> + <kbd>V</kbd> 可直接粘贴截图
@@ -659,7 +686,10 @@ export const WordOcrPage: React.FC = () => {
             <div className="panel-head">
               <div>
                 <h3>最近识别</h3>
-                <p>点击任意一条记录，查看并挑选其中的单词</p>
+                <p>
+                  <span className="recent-desc-full">点击任意一条记录，查看并挑选其中的单词</span>
+                  <span className="recent-desc-short">点击记录挑选单词</span>
+                </p>
               </div>
               <button type="button" className="text-btn" onClick={() => navigate("/history")}>
                 查看全部
@@ -705,7 +735,7 @@ export const WordOcrPage: React.FC = () => {
           </div>
         </div>
 
-        <aside className="panel ocr-side">
+        <aside className="panel ocr-side" ref={ocrSideRef}>
           <div className="panel-head">
             <div>
               <h3>识别结果</h3>
@@ -720,7 +750,14 @@ export const WordOcrPage: React.FC = () => {
                 <ScanLine className="icon" strokeWidth={1.8} />
               </div>
               <h4>{isRecognizing ? "正在识别…" : "还没有识别结果"}</h4>
-              <p>上传图片 / 文档，或点击左侧的最近识别记录，单词会显示在这里。</p>
+              <p>
+                <span className="ocr-empty-desc-full">
+                  上传图片 / 文档，或点击左侧的最近识别记录，单词会显示在这里。
+                </span>
+                <span className="ocr-empty-desc-short">
+                  上传图片/文档，或点开上方最近识别记录，单词会显示在这里。
+                </span>
+              </p>
               {!isRecognizing && (
                 <div className="empty-tips">
                   <span>自动去重</span>
@@ -746,9 +783,9 @@ export const WordOcrPage: React.FC = () => {
                 </span>
               </div>
 
-              <div className="ocr-results">
+              <div className="ocr-results scroll-y">
                 {results.map((item, index) => {
-                  const isExisting = existingWords.has(item.word.toLowerCase());
+                  const isExisting = existingWords.has(item.word);
                   const isSelected = selectedWords.has(item.word);
                   return (
                     <label

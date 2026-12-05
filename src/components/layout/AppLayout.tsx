@@ -6,10 +6,10 @@ import { cn } from "@/lib/utils";
 
 const navItems = [
   { to: "/", label: "单词识别", icon: ScanLine, end: true },
-  { to: "/history", label: "识别历史", icon: History, end: false },
+  { to: "/history", label: "历史记录", icon: History, end: false },
   { to: "/wordbook", label: "生词本", icon: BookOpen, end: false },
-  { to: "/review", label: "复习", icon: Sparkles, end: false },
-  { to: "/quiz", label: "测验", icon: ListChecks, end: false },
+  { to: "/learn", label: "单词学习", icon: Sparkles, end: false },
+  { to: "/quiz", label: "单词测验", icon: ListChecks, end: false },
   { to: "/stats", label: "统计", icon: BarChart3, end: false },
 ];
 

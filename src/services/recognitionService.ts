@@ -112,6 +112,18 @@ export async function fetchRecognitionDetail(id: number): Promise<RecognitionDet
   }
 }
 
+export async function renameRecognitionRecord(
+  id: number,
+  name: string
+): Promise<{ imageName: string }> {
+  try {
+    const response = await axios.patch(`${API_BASE}/recognition/${id}`, { name });
+    return { imageName: String(response.data?.imageName ?? name) };
+  } catch (error) {
+    throw new Error(toErrorMessage(error, "重命名识别记录失败"));
+  }
+}
+
 export async function deleteRecognitionRecord(id: number): Promise<void> {
   try {
     await axios.delete(`${API_BASE}/recognition/${id}`);

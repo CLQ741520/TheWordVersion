@@ -1,6 +1,3 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import axios from "axios";
-import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import {
   BarChart3,
   BookOpen,
@@ -12,17 +9,28 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   ScanLine,
-  Search,
   Settings,
   Sparkles,
   Sun,
 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { NavLink, useLocation } from "react-router-dom";
 
+import { UpdatePrompt } from "@/components/UpdatePrompt";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
-import { getOrCreateClientId } from "@/services/clientId";
-import { API_BASE } from "@/services/config";
 import { fetchReviewQueue } from "@/services/studyService";
 import { fetchWordbookWords } from "@/services/wordbookService";
+import {
+  applyTheme,
+  type CustomTheme,
+  emitThemeChange,
+  resolveBaseTheme,
+  SYSTEM_DARK_QUERY,
+  systemBaseTheme,
+  THEME_CHANGE_EVENT,
+  THEMES_CHANGE_EVENT,
+  type ThemeValue,
+} from "@/utils/theme";
 
 interface NavEntry {
   to: string;
@@ -34,55 +42,89 @@ interface NavEntry {
 const studyNav: NavEntry[] = [
   { to: "/", label: "单词识别", icon: ScanLine, end: true },
   { to: "/wordbook", label: "生词本", icon: BookOpen },
-  { to: "/review", label: "复习", icon: Sparkles },
-  { to: "/read", label: "跟读", icon: Mic },
-  { to: "/quiz", label: "测验", icon: ListChecks },
+  { to: "/learn", label: "单词学习", icon: Sparkles },
+  { to: "/read", label: "单词跟读", icon: Mic },
+  { to: "/quiz", label: "单词测验", icon: ListChecks },
 ];
 
 const dataNav: NavEntry[] = [
-  { to: "/history", label: "识别历史", icon: History },
+  { to: "/history", label: "历史记录", icon: History },
   { to: "/stats", label: "学习统计", icon: BarChart3 },
 ];
 
 const pageTitles: Record<string, string> = {
   "/": "单词识别",
   "/wordbook": "生词本",
-  "/review": "复习",
-  "/read": "跟读",
-  "/quiz": "测验",
-  "/history": "识别历史",
+  "/learn": "单词学习",
+  "/read": "单词跟读",
+  "/quiz": "单词测验",
+  "/history": "历史记录",
   "/stats": "学习统计",
   "/settings": "设置",
 };
 
-function formatDeviceId(clientId: string): string {
-  if (clientId.length <= 14) return clientId;
-  return `${clientId.slice(0, 8)}…${clientId.slice(-6)}`;
-}
-
 export function AppShell({ children }: { children: React.ReactNode }) {
   const location = useLocation();
-  const navigate = useNavigate();
-  const searchRef = useRef<HTMLInputElement>(null);
 
   const [collapsed, setCollapsed] = useLocalStorage("asywl:sidebar", false);
-  const [theme, setTheme] = useLocalStorage<"light" | "dark">("asywl:theme", "light");
+  // 窄屏（手机 / 平板）用抽屉导航替代固定侧栏
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [isNarrow, setIsNarrow] = useState(() =>
+    window.matchMedia("(max-width: 1080px)").matches
+  );
+  const [theme, setTheme] = useLocalStorage<ThemeValue>("asywl:theme", "light");
+  const [customThemes, setCustomThemes] = useLocalStorage<CustomTheme[]>(
+    "asywl:custom-themes",
+    []
+  );
   const [density] = useLocalStorage<"comfortable" | "compact">("asywl:density", "comfortable");
-  const [query, setQuery] = useState("");
   const [wordCount, setWordCount] = useState<number | null>(null);
   const [dueCount, setDueCount] = useState<number | null>(null);
-  const [syncState, setSyncState] = useState<"checking" | "ok" | "offline">("checking");
 
-  const clientId = useMemo(() => getOrCreateClientId(), []);
   const currentTitle = pageTitles[location.pathname] ?? "单词识别";
+  // 主题为「跟随系统」时，系统切换浅色/深色需要触发重渲染与重新应用
+  const [systemDark, setSystemDark] = useState(() => systemBaseTheme() === "dark");
+  const baseTheme = resolveBaseTheme(theme, customThemes);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    const media = window.matchMedia(SYSTEM_DARK_QUERY);
+    const onChange = () => setSystemDark(media.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    applyTheme(theme, customThemes);
+  }, [theme, customThemes, systemDark]);
 
   useEffect(() => {
     document.documentElement.dataset.collapsed = collapsed ? "true" : "false";
   }, [collapsed]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1080px)");
+    const onChange = () => {
+      setIsNarrow(media.matches);
+      if (!media.matches) setMobileNavOpen(false);
+    };
+    onChange();
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  // 切换页面后收起抽屉
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileNavOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.density = density;
@@ -90,12 +132,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const onThemeChange = (event: Event) => {
-      const value = (event as CustomEvent<"light" | "dark">).detail;
-      if (value === "light" || value === "dark") setTheme(value);
+      const value = (event as CustomEvent<ThemeValue>).detail;
+      if (typeof value === "string") setTheme(value);
     };
-    window.addEventListener("asywl:theme-change", onThemeChange);
-    return () => window.removeEventListener("asywl:theme-change", onThemeChange);
-  }, [setTheme]);
+    const onThemesChange = (event: Event) => {
+      const value = (event as CustomEvent<CustomTheme[]>).detail;
+      if (Array.isArray(value)) setCustomThemes(value);
+    };
+    window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
+    window.addEventListener(THEMES_CHANGE_EVENT, onThemesChange);
+    return () => {
+      window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
+      window.removeEventListener(THEMES_CHANGE_EVENT, onThemesChange);
+    };
+  }, [setTheme, setCustomThemes]);
+
+  const toggleTheme = () => {
+    const next: ThemeValue = baseTheme === "dark" ? "light" : "dark";
+    setTheme(next);
+    emitThemeChange(next);
+  };
 
   const refreshCounts = useCallback(() => {
     fetchWordbookWords()
@@ -108,29 +164,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     refreshCounts();
-    axios
-      .get(`${API_BASE}/health`)
-      .then(() => setSyncState("ok"))
-      .catch(() => setSyncState("offline"));
   }, [refreshCounts, location.pathname]);
 
+  // 生词本增删改后同步侧栏数量，无需切换页面即可更新
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
-        event.preventDefault();
-        searchRef.current?.focus();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  const submitSearch = () => {
-    const value = query.trim();
-    if (!value) return;
-    navigate(`/wordbook?q=${encodeURIComponent(value)}`);
-    setQuery("");
-  };
+    const onWordbookChanged = () => refreshCounts();
+    window.addEventListener("asywl:wordbook-changed", onWordbookChanged);
+    return () => window.removeEventListener("asywl:wordbook-changed", onWordbookChanged);
+  }, [refreshCounts]);
 
   const renderNav = (items: NavEntry[]) =>
     items.map(({ to, label, icon: Icon, end }) => (
@@ -146,7 +187,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {to === "/wordbook" && wordCount !== null && (
           <span className="nav-badge">{wordCount}</span>
         )}
-        {to === "/review" && dueCount !== null && dueCount > 0 && (
+        {to === "/learn" && dueCount !== null && dueCount > 0 && (
           <span className="nav-badge accent">{dueCount}</span>
         )}
         {to === "/" && <span className="nav-dot" />}
@@ -154,7 +195,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     ));
 
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      data-mobile-nav={mobileNavOpen ? "open" : "closed"}
+    >
       <aside className="sidebar" id="sidebar">
         <div className="brand">
           <div className="brand-mark">
@@ -186,20 +230,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </nav>
 
         <div className="sidebar-foot">
-          <div className="device-card">
-            <div className="device-card-top">
-              <span className={`status-dot${syncState === "offline" ? " offline" : ""}`} />
-              <span>
-                {syncState === "checking"
-                  ? "正在连接数据服务…"
-                  : syncState === "ok"
-                    ? "服务端同步正常"
-                    : "离线 · 数据保存在本机"}
-              </span>
-            </div>
-            <div className="device-id">设备 {formatDeviceId(clientId)}</div>
-            <div className="device-meta">不显示服务器地址</div>
-          </div>
           <NavLink
             to="/settings"
             className={({ isActive }) => `nav-item${isActive ? " active" : ""}`}
@@ -211,14 +241,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </aside>
 
+      <button
+        type="button"
+        className="sidebar-backdrop"
+        aria-label="关闭导航"
+        onClick={() => setMobileNavOpen(false)}
+      />
+
       <div className="workspace">
         <header className="topbar">
           <div className="topbar-left">
             <button
               type="button"
               className="icon-btn expand-btn"
-              title="展开侧边栏"
-              onClick={() => setCollapsed(false)}
+              title={isNarrow ? "打开导航" : "展开侧边栏"}
+              onClick={() => {
+                if (isNarrow) setMobileNavOpen(true);
+                else setCollapsed(false);
+              }}
             >
               <PanelLeftOpen className="icon" strokeWidth={1.8} />
             </button>
@@ -229,34 +269,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
           </div>
 
-          <div className="topbar-center">
-            <div className="searchbox" id="searchbox">
-              <Search className="icon" strokeWidth={1.8} />
-              <input
-                ref={searchRef}
-                id="globalSearch"
-                type="text"
-                placeholder="搜索生词本中的单词或释义…"
-                autoComplete="off"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") submitSearch();
-                }}
-              />
-              <kbd>Ctrl K</kbd>
-            </div>
-          </div>
-
           <div className="topbar-right">
             <button
               type="button"
               className="icon-btn"
               id="themeToggle"
               title="切换浅色 / 深色"
-              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              onClick={toggleTheme}
             >
-              {theme === "dark" ? (
+              {baseTheme === "dark" ? (
                 <Moon className="icon" strokeWidth={1.8} />
               ) : (
                 <Sun className="icon" strokeWidth={1.8} />
@@ -269,6 +290,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {children}
         </main>
       </div>
+
+      <UpdatePrompt />
     </div>
   );
 }

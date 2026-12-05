@@ -46,21 +46,58 @@ npm run dist:mac
 
 也可以通过仓库内的 GitHub Actions 工作流 `.github/workflows/desktop-build.yml` 在 macOS 运行器上自动构建，产物在 Actions 页面下载。
 
+### 版本推送与在线升级
+
+桌面版内置了自研的轻量更新器（不依赖 electron-updater）：
+
+- **版本清单**：公开 Gitee 仓库 `LikQ0317/asy-wl-update` 的 `raw/main/latest.json`
+- **安装包**：阿里云 OSS 公共读 bucket `asywl-update`（广州）根目录的 `AsyWL-Setup.exe`，每次发版覆盖同名对象
+- **交互**：启动 4 秒后检查；发现新版本时弹窗，可立即更新 / 跳过此版本 / 下次再说 / 不再提醒此版本；清单可用 `"force": true` 标记强制更新
+- **静默自动更新**：默认关闭，可在 设置 → 关于 AsyWL 开启；开启后自动下载，退出应用时用 NSIS `/S` 安装（AsyWL 为 perMachine 安装，仍会弹一次 Windows UAC 管理员授权）
+- **校验**：下载完成后校验 SHA256；安装包完整性以清单中的 `sha256` 为准
+
+发版流程（版本号必须递增，否则旧版识别不到）：
+
+```bash
+# 1. 改 package.json 版本号，并在 update-notes.json 里补充该版本的更新日志
+#    公开发版必须用 public 构建：不会把项目根目录的 .env 打进安装包
+npm run dist:win:public
+
+# 2. 把 release/AsyWL-Setup-<version>.exe 上传到 OSS 固定对象
+ossutil cp release/AsyWL-Setup-<version>.exe oss://asywl-update/AsyWL-Setup.exe -f
+
+# 3. 生成清单（默认安装包地址就是上面的 OSS 对象）
+npm run release:manifest
+#    需要强制更新时：npm run release:manifest -- --force
+
+# 4. 把 release/latest.json 放到 LikQ0317/asy-wl-update 的 main 根目录并 push
+
+# 5. 打开旧版 → 设置 → 关于 AsyWL → 检查更新
+```
+
+首次接入更新器的版本（1.3.0）需要用户手动安装一次；之后的新版本才会被自动发现。
+
+> ⚠️ `npm run dist:win` 是本地构建，会把项目根目录 `.env`（百度 OCR Key/Secret、数据库口令）复制进 `resources/env/.env`，**只能自己用，不能上传到公开 OSS**。公开发版请用 `npm run dist:win:public`；`release:manifest` 检测到安装包携带 `.env` 会直接拒绝生成清单。公开构建的用户如需 OCR，可在 `%APPDATA%\AsyWL\.env` 自行填写密钥（见下一节）。
+
+测试时可用环境变量覆盖：`ASYWL_UPDATE_MANIFEST`（清单地址）、`ASYWL_UPDATE_ALLOW_HTTP=1`（允许本地 HTTP 清单）、`ASYWL_DISABLE_UPDATE_CHECK=1`（关闭启动检查）。
+
 ### 首次运行与 OCR 配置
 
-桌面版首次运行会在用户数据目录自动创建数据库。OCR 功能需要百度智能云 OCR 的 API Key：
+桌面版首次运行会在用户数据目录自动创建数据库。**公开安装包默认使用开发者部署的共享 OCR 服务，不需要配置 Key**；本地没有 `VITE_OCR_*` 时，内置服务会把识别请求转发到共享服务（`OCR_PROXY_URL` 可覆盖）。
+
+想使用自己的百度智能云 OCR 密钥时，在用户数据目录放置 `.env`：
 
 - Windows：`%APPDATA%\AsyWL\.env`
 - macOS：`~/Library/Application Support/AsyWL/.env`
-
-文件内容：
 
 ```env
 VITE_OCR_API_KEY=你的_API_Key
 VITE_OCR_SECRET_KEY=你的_Secret_Key
 ```
 
-如果构建时项目根目录存在 `.env`，安装包会携带一份作为默认配置；**公开分发安装包前请先删除该文件，避免泄露个人密钥**。
+`.env` 是明文，仅保存在自己的电脑/服务器上。公开构建不会携带项目根目录的 `.env`；`npm run dist:win` 只用于本机自用，不要上传到公开 OSS。
+
+共享 OCR 服务端在自己的 `.env` 中配置 `VITE_OCR_API_KEY` / `VITE_OCR_SECRET_KEY`，并用 `OCR_DAILY_LIMIT_PER_CLIENT`、`OCR_DAILY_LIMIT_PER_IP`、`OCR_DAILY_LIMIT_GLOBAL` 控制每日额度。客户端默认代理地址是 HTTP；正式分发建议配置 HTTPS 并用 `OCR_PROXY_URL` 覆盖。
 
 ## 移动端（Android）
 

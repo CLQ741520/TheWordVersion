@@ -62,7 +62,8 @@ export default function ReadPage() {
   const [heard, setHeard] = useState<Record<number, string>>({});
   const [tested, setTested] = useState<Record<number, true>>({});
   const [recording, setRecording] = useState(false);
-  const [audioUrl, setAudioUrl] = useState("");
+  // 录音按单词 id 隔离：每个单词只回放自己的跟读录音
+  const [audioUrls, setAudioUrls] = useState<Record<number, string>>({});
   const [audioError, setAudioError] = useState("");
 
   const recognitionSupported = useMemo(() => Boolean(getRecognitionConstructor()), []);
@@ -70,12 +71,23 @@ export default function ReadPage() {
   const streamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<RecognitionLike | null>(null);
   const stopTimerRef = useRef<number | null>(null);
-  const audioUrlRef = useRef("");
+  const audioUrlsRef = useRef<Record<number, string>>({});
   const audioRef = useRef<HTMLAudioElement>(null);
-  const activeWordIdRef = useRef<number | null>(null);
+  // 「重新开始」时丢弃正在录制、尚未保存的录音
+  const discardRecordingRef = useRef(false);
 
   const current = words[index];
+  const currentAudioUrl = current ? audioUrls[current.id] ?? "" : "";
   const currentScore = current ? scores[current.id] : undefined;
+  const phoneticUK = current?.phonetic_uk || "";
+  const phoneticUS = current?.phonetic_us || "";
+  // 只有英美音标都存在且不同时才值得提供切换
+  const hasAccentChoice = Boolean(phoneticUK && phoneticUS && phoneticUK !== phoneticUS);
+  const shownPhonetic = hasAccentChoice
+    ? accent === "UK"
+      ? phoneticUK
+      : phoneticUS
+    : current?.phonetic || "—";
 
   useEffect(() => {
     fetchWordbook({ pageSize: 100 })
@@ -86,7 +98,7 @@ export default function ReadPage() {
 
   useEffect(() => {
     return () => {
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      for (const url of Object.values(audioUrlsRef.current)) URL.revokeObjectURL(url);
       streamRef.current?.getTracks().forEach((track) => track.stop());
       recognitionRef.current?.abort();
       if (stopTimerRef.current !== null) window.clearTimeout(stopTimerRef.current);
@@ -118,14 +130,15 @@ export default function ReadPage() {
       setAudioError(
         window.isSecureContext
           ? "当前浏览器不支持录音，回放不可用"
-          : "当前打开方式无法录音，请通过本地服务或安装包打开"
+          : "当前为 HTTP 访问，浏览器禁止使用麦克风；请改用 HTTPS 地址打开，或使用桌面版安装包"
       );
       return;
     }
 
     setAudioError("");
     setRecording(true);
-    activeWordIdRef.current = word.id;
+    // 录制开始时的单词 id：即使之后切换单词，结果也只记录到这个单词
+    const wordId = word.id;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -138,16 +151,21 @@ export default function ReadPage() {
         if (event.data.size > 0) chunks.push(event.data);
       };
       recorder.onstop = () => {
-        const id = activeWordIdRef.current;
-        if (id !== null) setTested((prev) => ({ ...prev, [id]: true }));
+        mediaRecorderRef.current = null;
+        if (discardRecordingRef.current) {
+          discardRecordingRef.current = false;
+          return;
+        }
+        setTested((prev) => ({ ...prev, [wordId]: true }));
         if (chunks.length > 0) {
           const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
-          if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
           const url = URL.createObjectURL(blob);
-          audioUrlRef.current = url;
-          setAudioUrl(url);
+          // 重新录制同一单词时释放旧录音
+          const previous = audioUrlsRef.current[wordId];
+          if (previous) URL.revokeObjectURL(previous);
+          audioUrlsRef.current = { ...audioUrlsRef.current, [wordId]: url };
+          setAudioUrls((prev) => ({ ...prev, [wordId]: url }));
         }
-        mediaRecorderRef.current = null;
       };
       recorder.start();
 
@@ -166,11 +184,9 @@ export default function ReadPage() {
               alternatives.push(result[j].transcript);
             }
           }
-          const id = activeWordIdRef.current;
-          if (id === null) return;
           const text = alternatives.map((item) => item.trim()).filter(Boolean).join(" / ");
-          setScores((prev) => ({ ...prev, [id]: scorePronunciation(word.word, alternatives) }));
-          if (text) setHeard((prev) => ({ ...prev, [id]: text }));
+          setScores((prev) => ({ ...prev, [wordId]: scorePronunciation(word.word, alternatives) }));
+          if (text) setHeard((prev) => ({ ...prev, [wordId]: text }));
         };
         recognition.onend = () => {
           recognitionRef.current = null;
@@ -208,6 +224,8 @@ export default function ReadPage() {
   const goToIndex = useCallback(
     (next: number) => {
       if (recording) stopRecording();
+      // 切换单词时停止正在回放的录音，避免听到上一个词的跟读
+      audioRef.current?.pause();
       if (words.length === 0) return;
       setIndex(Math.min(Math.max(next, 0), words.length - 1));
     },
@@ -222,13 +240,20 @@ export default function ReadPage() {
   }, [accent, current]);
 
   const playRecording = useCallback(() => {
-    if (!audioUrl || !audioRef.current) return;
+    if (!currentAudioUrl || !audioRef.current) return;
     audioRef.current.currentTime = 0;
-    audioRef.current.play().catch(() => setAudioError("录音回放失败，请重新录制"));
-  }, [audioUrl]);
+    audioRef.current.play().catch(() => setAudioError("跟读回放失败，请重新录制"));
+  }, [currentAudioUrl]);
 
   const restart = useCallback(() => {
-    if (recording) stopRecording();
+    if (recording) {
+      discardRecordingRef.current = true;
+      stopRecording();
+    }
+    audioRef.current?.pause();
+    for (const url of Object.values(audioUrlsRef.current)) URL.revokeObjectURL(url);
+    audioUrlsRef.current = {};
+    setAudioUrls({});
     setScores({});
     setHeard({});
     setTested({});
@@ -237,6 +262,7 @@ export default function ReadPage() {
 
   const shuffleWords = useCallback(() => {
     if (recording) stopRecording();
+    audioRef.current?.pause();
     setWords((prev) => shuffle(prev));
     setIndex(0);
   }, [recording, stopRecording]);
@@ -275,7 +301,7 @@ export default function ReadPage() {
     hint = `与标准发音的匹配度 ${currentScore} 分。`;
   } else if (!recognitionSupported && current && tested[current.id]) {
     verdict = "已录音 · 请回放对比";
-    hint = "当前环境不支持自动语音识别，点击「回放录音」与标准发音对比。";
+    hint = "当前环境不支持自动语音识别，点击「回放跟读」与标准发音对比。";
   }
   if (audioError) hint = audioError;
 
@@ -287,7 +313,7 @@ export default function ReadPage() {
             <span className="eyebrow-dot" />
             听音 · 跟读 · 评分
           </div>
-          <h1>跟读测验</h1>
+          <h1>单词跟读</h1>
           <p>先听标准发音，再跟读单词。支持自动评分的环境会给出发音匹配度，录音可随时回放。</p>
         </div>
         <div className="page-actions">
@@ -339,23 +365,25 @@ export default function ReadPage() {
               <div className="read-word-box">
                 <div className="read-word">{current.word}</div>
                 <div className="phonetic-row center">
-                  <span className="phonetic-text">{current.phonetic || "—"}</span>
-                  <div className="accent-toggle">
-                    <button
-                      type="button"
-                      className={accent === "US" ? "active" : ""}
-                      onClick={() => setAccent("US")}
-                    >
-                      US
-                    </button>
-                    <button
-                      type="button"
-                      className={accent === "UK" ? "active" : ""}
-                      onClick={() => setAccent("UK")}
-                    >
-                      UK
-                    </button>
-                  </div>
+                  <span className="phonetic-text">{shownPhonetic}</span>
+                  {hasAccentChoice && (
+                    <div className="accent-toggle">
+                      <button
+                        type="button"
+                        className={accent === "US" ? "active" : ""}
+                        onClick={() => setAccent("US")}
+                      >
+                        US
+                      </button>
+                      <button
+                        type="button"
+                        className={accent === "UK" ? "active" : ""}
+                        onClick={() => setAccent("UK")}
+                      >
+                        UK
+                      </button>
+                    </div>
+                  )}
                   <button
                     type="button"
                     className="sound-btn sm"
@@ -404,11 +432,11 @@ export default function ReadPage() {
                   type="button"
                   className="btn ghost"
                   onClick={playRecording}
-                  disabled={!audioUrl}
-                  title="回放最近一次跟读录音"
+                  disabled={!currentAudioUrl}
+                  title="回放该单词的跟读录音"
                 >
                   <Volume2 className="icon" strokeWidth={1.8} />
-                  回放录音
+                  回放跟读
                 </button>
                 <button
                   type="button"
@@ -428,7 +456,7 @@ export default function ReadPage() {
               </div>
             </>
           )}
-          <audio ref={audioRef} src={audioUrl || undefined} hidden />
+          <audio ref={audioRef} src={currentAudioUrl || undefined} hidden />
         </div>
 
         <aside className="read-side">
@@ -485,7 +513,7 @@ export default function ReadPage() {
             </div>
             <div>
               <strong>小提示</strong>
-              <p>先点喇叭听一遍标准发音，再朗读单词；桌面版若无法自动评分，可回放录音自行对比。</p>
+              <p>先点喇叭听一遍标准发音，再朗读单词；桌面版若无法自动评分，可回放跟读自行对比。</p>
             </div>
           </div>
         </aside>

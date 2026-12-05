@@ -60,6 +60,188 @@ function clientIdOf(res: express.Response): string {
   return String(res.locals.clientId ?? '');
 }
 
+/** 常见不规则复数（单数 → 复数） */
+const IRREGULAR_PLURALS: Record<string, string> = {
+  child: 'children',
+  man: 'men',
+  woman: 'women',
+  person: 'people',
+  mouse: 'mice',
+  goose: 'geese',
+  foot: 'feet',
+  tooth: 'teeth',
+  ox: 'oxen',
+  die: 'dice',
+  louse: 'lice',
+  analysis: 'analyses',
+  crisis: 'crises',
+  phenomenon: 'phenomena',
+  criterion: 'criteria',
+  bacterium: 'bacteria',
+  medium: 'media',
+  datum: 'data',
+  index: 'indices',
+  matrix: 'matrices',
+  appendix: 'appendices',
+  vertex: 'vertices',
+};
+
+/** a、b 是否为同一单词的屈折形式（主要是单复数），大小写不敏感 */
+function isInflectionPair(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  if (x === y) return true;
+  const [base, inflected] = x.length <= y.length ? [x, y] : [y, x];
+  if (IRREGULAR_PLURALS[base] === inflected) return true;
+  if (inflected === `${base}s` || inflected === `${base}es`) return true;
+  if (/[^aeiou]y$/.test(base) && inflected === `${base.slice(0, -1)}ies`) return true;
+  if (base.endsWith('fe') && inflected === `${base.slice(0, -2)}ves`) return true;
+  if (base.endsWith('f') && inflected === `${base.slice(0, -1)}ves`) return true;
+  return false;
+}
+
+/**
+ * 词组中是否出现同一词的单复数形式（OCR 排版造成，不应作为词组）。
+ * 相邻词含重复；非相邻词只查严格单复数，避免误伤 as soon as possible。
+ */
+function hasInflectionPair(phrase: string): boolean {
+  const tokens = phrase.toLowerCase().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (isInflectionPair(tokens[i], tokens[i + 1])) return true;
+  }
+  for (let i = 0; i < tokens.length; i += 1) {
+    for (let j = i + 2; j < tokens.length; j += 1) {
+      const x = tokens[i].toLowerCase();
+      const y = tokens[j].toLowerCase();
+      if (x !== y && isInflectionPair(x, y)) return true;
+    }
+  }
+  return false;
+}
+
+/** OCR 里的词性/人称标注，不是真实单词，含这些词的词组都是排版噪音 */
+const LABEL_TOKENS = new Set(['pl', 'sb', 'sth']);
+
+/** 词组是否为 OCR 噪音：单复数拼在一起（apple apples / apple pl. apples），或混入 pl./sb./sth. 标注 */
+function isNoisePhrase(word: string): boolean {
+  if (hasInflectionPair(word)) return true;
+  return word
+    .toLowerCase()
+    .split(/\s+/)
+    .some((token) => LABEL_TOKENS.has(token.replace(/\.$/, '')));
+}
+
+// ── 教材音标规范 ──
+// 注意：这些常量必须在 initDatabase() 执行前完成初始化（migratePhoneticNotation 会用到），
+// 因此放在文件靠前的位置，不能挪到 normalizePhonetic 附近。
+
+/**
+ * 教材印刷版常用的音标写法。外部词典（Free Dictionary API 等）使用严格 IPA 符号，
+ * 教材则用更直观的字母，显示出来会像「倒置的 r」等，统一在这里转换：
+ * ɹ/ɻ→r、ɾ→t、ɡ→g、ɛ→e、ɚ→ər、ɝ→ɜːr；并去掉音节分隔点与组合附加符号。
+ */
+const TEXTBOOK_IPA_REPLACEMENTS: [RegExp, string][] = [
+  [/[ɹɻ]/g, 'r'],
+  [/ɾ/g, 't'],
+  [/ɡ/g, 'g'],
+  [/ɛ/g, 'e'],
+  [/ɚ/g, 'ər'],
+  [/ɝ/g, 'ɜːr'],
+  [/ɨ/g, 'ɪ'],
+  [/ɐ/g, 'ʌ'],
+  [/ɘ/g, 'ə'],
+  [/ɵ/g, 'ʊ'],
+  // 美式转写常把 street 开头的 /st/ 标成 /ʃt/，教材统一写作 /st/
+  [/ʃt/g, 'st'],
+  [/ʔ/g, ''],
+  [/\./g, ''],
+  [/‿/g, ''],
+  // 组合附加符号（t͡ʃ、t̬、n̩、ɒ̃、ɪ̈ 等），教材印刷不标（U+0300–U+036F）
+  [/[̀-ͯ]/g, ''],
+];
+
+/**
+ * 数据源对少量词的音标有误或与教材写法差异较大，按教材写法修正（键为小写单词）。
+ * crayon 被 FreeDict 标成法语鼻化元音 /ˈkɹeɪ.ɒ̃/，family、good 的美式音标也存在异常。
+ */
+const TEXTBOOK_PHONETIC_OVERRIDES: Record<
+  string,
+  { phonetic?: string; phoneticUK?: string; phoneticUS?: string }
+> = {
+  crayon: { phonetic: '/ˈkreɪən/', phoneticUK: '/ˈkreɪən/', phoneticUS: '/ˈkreɪən/' },
+  family: { phonetic: '/ˈfæməli/', phoneticUK: '/ˈfæməli/', phoneticUS: '/ˈfæməli/' },
+  children: {
+    phonetic: '/ˈtʃɪldrən/',
+    phoneticUK: '/ˈtʃɪldrən/',
+    phoneticUS: '/ˈtʃɪldrən/',
+  },
+  // FreeDict 把 good 的英式音标标成 /ɡʊ(d)/，删括号后会丢掉词尾 d
+  good: { phonetic: '/gʊd/', phoneticUK: '/gʊd/', phoneticUS: '/gʊd/' },
+  // 以下词条的缓存曾被数据源错挂了别的词的音标（如 Smithsonian / elevate），按教材写法修正
+  badminton: {
+    phonetic: '/ˈbædmɪntən/',
+    phoneticUK: '/ˈbædmɪntən/',
+    phoneticUS: '/ˈbædmɪntən/',
+  },
+  favourite: { phonetic: '/ˈfeɪvərɪt/', phoneticUK: '/ˈfeɪvərɪt/', phoneticUS: '/ˈfeɪvərɪt/' },
+  lights: { phonetic: '/laɪts/', phoneticUK: '/laɪts/', phoneticUS: '/laɪts/' },
+  national: { phonetic: '/ˈnæʃnəl/', phoneticUK: '/ˈnæʃnəl/', phoneticUS: '/ˈnæʃnəl/' },
+  scarves: { phonetic: '/skɑːvz/', phoneticUK: '/skɑːvz/', phoneticUS: '/skɑːvz/' },
+  "children's": {
+    phonetic: '/ˈtʃɪldrənz/',
+    phoneticUK: '/ˈtʃɪldrənz/',
+    phoneticUS: '/ˈtʃɪldrənz/',
+  },
+  oficer: { phonetic: '/ˈɒfɪsə/', phoneticUK: '/ˈɒfɪsə/', phoneticUS: '/ˈɑfɪsər/' },
+  mary: { phonetic: '/ˈmeəri/', phoneticUK: '/ˈmeəri/', phoneticUS: '/ˈmeri/' },
+  "all year": { phonetic: '/ɔːl jɪə/' },
+  "all year round": { phonetic: '/ɔːl jɪə raʊnd/' },
+  "bike wheel": { phonetic: '/baɪk wiːl/' },
+  "the way": { phonetic: '/ðə weɪ/' },
+  "wheel four": { phonetic: '/wiːl fɔː/' },
+  hee: { phonetic: '/hiː/' },
+  "foot feet": { phonetic: '/fʊt fiːt/' },
+  "swam swim": { phonetic: '/swæm swɪm/' },
+  "tooth teeth": { phonetic: '/tuːθ tiːθ/' },
+  "child children": { phonetic: '/tʃaɪld ˈtʃɪldrən/' },
+  "teacher's day": { phonetic: '/ˈtiːtʃəz deɪ/' },
+  "children's day": { phonetic: '/ˈtʃɪldrənz deɪ/' },
+  "national day": { phonetic: '/ˈnæʃnəl deɪ/' },
+  "pencil box": { phonetic: '/ˈpensl bɒks/' },
+  "planting day": { phonetic: '/ˈplɑːntɪŋ deɪ/' },
+  "tree planting": { phonetic: '/triː ˈplɑːntɪŋ/' },
+  "tree planting day": { phonetic: '/triː ˈplɑːntɪŋ deɪ/' },
+  "factory worker": { phonetic: '/ˈfæktri ˈwɜːkə/' },
+  "office worker": { phonetic: '/ˈɒfɪs ˈwɜːkə/' },
+  "police oficer": { phonetic: '/pəˈliːs ˈɒfɪsə/' },
+  "police officer": { phonetic: '/pəˈliːs ˈɒfɪsə/' },
+};
+
+/**
+ * 数据源曾把近似词/推荐词条的音标挂到别的词上（如 Smithsonian、elevate、petrified）。
+ * 只有当查询的确实是括号中的原词时才保留，否则视为错挂音标并清空。
+ */
+const MISATTRIBUTED_PHONETIC_PATTERNS: { pattern: RegExp; owner: string }[] = [
+  { pattern: /smɪðəˈriːnz/, owner: 'smithsonian' },
+  { pattern: /ˈelɪveɪt/, owner: 'elevate' },
+  { pattern: /ˈpetrəfaɪd/, owner: 'petrified' },
+  { pattern: /fɪkstɡɪə/, owner: 'fixed gear bike' },
+  { pattern: /mɪlki\s*ˈweɪ/, owner: 'milky way' },
+  { pattern: /fɔːwiːl\s*ˈdraɪv/, owner: 'four-wheel drive' },
+  { pattern: /heɪl\s*ˈmeəri/, owner: 'hail mary' },
+  { pattern: /hiːhɔː/, owner: 'hee-haw' },
+  { pattern: /tiːtʃəz\s*ˈpet/, owner: "teacher's pet" },
+];
+
+function isMisattributedPhonetic(word: string, value: string): boolean {
+  if (!value) return false;
+  const plain = value.replace(/[\/\[\]]/g, '');
+  const key = word.trim().toLowerCase().replace(/\s+/g, ' ');
+  return MISATTRIBUTED_PHONETIC_PATTERNS.some(
+    (item) => item.pattern.test(plain) && key !== item.owner
+  );
+}
+
 // ── SQLite 初始化 ──
 // 可通过环境变量 SQLITE_DB_PATH 自定义数据库路径（如持久化卷挂载路径）
 const DB_PATH = process.env.SQLITE_DB_PATH || path.resolve(__dirname, '../data/word_app.db');
@@ -109,6 +291,8 @@ async function initDatabase() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       word TEXT NOT NULL UNIQUE,
       phonetic TEXT DEFAULT '',
+      phonetic_uk TEXT DEFAULT '',
+      phonetic_us TEXT DEFAULT '',
       translation TEXT DEFAULT '',
       created_at TEXT DEFAULT (datetime('now', 'localtime')),
       updated_at TEXT DEFAULT (datetime('now', 'localtime'))
@@ -140,6 +324,8 @@ async function initDatabase() {
       owner TEXT NOT NULL DEFAULT '__legacy__',
       word TEXT NOT NULL,
       phonetic TEXT DEFAULT '',
+      phonetic_uk TEXT DEFAULT '',
+      phonetic_us TEXT DEFAULT '',
       translation TEXT DEFAULT '',
       source TEXT DEFAULT 'manual',
       status TEXT DEFAULT 'learning',
@@ -166,9 +352,36 @@ async function initDatabase() {
       created_at TEXT DEFAULT (datetime('now', 'localtime'))
     )
   `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS quiz_record (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      owner TEXT NOT NULL DEFAULT '__legacy__',
+      mode TEXT NOT NULL DEFAULT 'choice',
+      question_count INTEGER NOT NULL DEFAULT 0,
+      answered_count INTEGER NOT NULL DEFAULT 0,
+      correct_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now', 'localtime'))
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS quiz_record_item (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      record_id INTEGER NOT NULL,
+      word TEXT NOT NULL,
+      phonetic TEXT DEFAULT '',
+      translation TEXT DEFAULT '',
+      type TEXT DEFAULT '',
+      answer TEXT DEFAULT '',
+      user_answer TEXT DEFAULT '',
+      correct INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (record_id) REFERENCES quiz_record(id) ON DELETE CASCADE
+    )
+  `);
   // 旧库升级：加 owner 列、重建 wordbook 唯一约束；新库只补版本号
   migrateOwnerSchema(existedOnDisk);
   ensureIndexes();
+  ensurePhoneticColumns();
+  migratePhoneticNotation();
 
   saveDatabase();
   console.log(`SQLite 数据库已就绪: ${DB_PATH}`);
@@ -339,6 +552,22 @@ function migrateOwnerSchema(existedOnDisk: boolean) {
   console.log(`数据库已迁移到 schema v${SCHEMA_VERSION}（旧数据归属: ${target}）`);
 }
 
+/** 旧库补英美音标列（幂等；新建的表已自带这两列） */
+function ensurePhoneticColumns() {
+  const statements: { sql: string; params: any[] }[] = [];
+  for (const table of ['word_info', 'wordbook']) {
+    for (const column of ['phonetic_uk', 'phonetic_us']) {
+      if (!tableHasColumn(table, column)) {
+        statements.push({
+          sql: `ALTER TABLE ${table} ADD COLUMN ${column} TEXT DEFAULT ''`,
+          params: [],
+        });
+      }
+    }
+  }
+  if (statements.length > 0) dbRunBatch(statements);
+}
+
 function ensureIndexes() {
   dbRunBatch(
     [
@@ -347,6 +576,8 @@ function ensureIndexes() {
       'CREATE INDEX IF NOT EXISTS idx_study_record_owner_created ON study_record(owner, created_at)',
       'CREATE INDEX IF NOT EXISTS idx_recognition_owner_id ON recognition_record(owner, id DESC)',
       'CREATE INDEX IF NOT EXISTS idx_word_recognition_record_id ON word_recognition(record_id)',
+      'CREATE INDEX IF NOT EXISTS idx_quiz_record_owner_created ON quiz_record(owner, created_at DESC)',
+      'CREATE INDEX IF NOT EXISTS idx_quiz_record_item_record ON quiz_record_item(record_id)',
     ].map((sql) => ({ sql, params: [] as any[] }))
   );
 }
@@ -421,9 +652,15 @@ function scheduleNextReview(row: any, quality: ReviewQuality): ReviewState {
 }
 
 /** 从可选来源中补齐单词的音标与中译（优先复用 word_info 缓存） */
-async function resolveWordInfo(word: string): Promise<{ phonetic: string; translation: string }> {
-  const lowerWord = word.toLowerCase();
-  const cached = dbQueryAll('SELECT phonetic, translation FROM word_info WHERE word = ?', [lowerWord])[0];
+async function resolveWordInfo(
+  word: string
+): Promise<{ phonetic: string; phoneticUK: string; phoneticUS: string; translation: string }> {
+  // 缓存键保留大小写：China（中国）与 china（瓷器）释义不同，不能共用缓存
+  const cacheKey = word.trim();
+  const cached = dbQueryAll(
+    'SELECT phonetic, phonetic_uk, phonetic_us, translation FROM word_info WHERE word = ?',
+    [cacheKey]
+  )[0];
   const cachedPhonetic = cached?.phonetic ?? '';
   const cachedTranslation = cached?.translation ?? '';
 
@@ -434,18 +671,27 @@ async function resolveWordInfo(word: string): Promise<{ phonetic: string; transl
     normalizePhonetic(cachedPhonetic) === cachedPhonetic;
   const cachedTranslationUsable = !!cachedTranslation && hasChinese(cachedTranslation);
 
+  const usableAccent = (value: unknown) => {
+    const raw = String(value ?? '');
+    return raw && isValidPhonetic(raw) && normalizePhonetic(raw) === raw ? raw : '';
+  };
+  const cachedUK = usableAccent(cached?.phonetic_uk);
+  const cachedUS = usableAccent(cached?.phonetic_us);
+
   if (cachedPhoneticUsable && cachedTranslationUsable) {
     return {
-      phonetic: cachedPhonetic,
+      ...applyTextbookOverride(cacheKey, cachedPhonetic, cachedUK, cachedUS),
       translation: simplifyTranslation(cachedTranslation) || cachedTranslation,
     };
   }
 
-  const info = await getWordInfo(lowerWord);
+  const info = await getWordInfo(cacheKey);
   const phonetic =
     (cachedPhoneticUsable ? cachedPhonetic : info.phonetic) ||
     normalizePhonetic(cachedPhonetic) ||
     '';
+  const phoneticUK = cachedUK || info.phoneticUK || '';
+  const phoneticUS = cachedUS || info.phoneticUS || '';
   const translation =
     (cachedTranslationUsable
       ? simplifyTranslation(cachedTranslation) || cachedTranslation
@@ -455,25 +701,131 @@ async function resolveWordInfo(word: string): Promise<{ phonetic: string; transl
     '';
 
   // 回写词典缓存（存规范化后的值），避免下次收录同一单词时重复请求第三方接口
-  if (phonetic || translation) {
+  const final = applyTextbookOverride(cacheKey, phonetic, phoneticUK, phoneticUS);
+  if (final.phonetic || translation) {
     dbRun(
-      `INSERT INTO word_info (word, phonetic, translation)
-       VALUES (?, ?, ?)
+      `INSERT INTO word_info (word, phonetic, phonetic_uk, phonetic_us, translation)
+       VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(word) DO UPDATE SET
          phonetic = excluded.phonetic,
+         phonetic_uk = CASE WHEN excluded.phonetic_uk != '' THEN excluded.phonetic_uk ELSE word_info.phonetic_uk END,
+         phonetic_us = CASE WHEN excluded.phonetic_us != '' THEN excluded.phonetic_us ELSE word_info.phonetic_us END,
          translation = excluded.translation,
          updated_at = datetime('now', 'localtime')`,
-      [lowerWord, phonetic, translation]
+      [cacheKey, final.phonetic, final.phoneticUK, final.phoneticUS, translation]
     );
   }
 
-  return { phonetic, translation };
+  return { ...final, translation };
 }
 
 function parsePositiveInt(value: unknown, fallback: number, max: number): number {
   const parsed = Number.parseInt(String(value ?? ''), 10);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
   return Math.min(parsed, max);
+}
+
+// ── 共享 OCR 代理 ──
+// 公开安装包不携带百度密钥：本地没有 VITE_OCR_* 时，把识别请求转发到
+// 开发者部署的共享服务；服务端持有密钥，客户端只发图片，拿不到 Key。
+const OCR_PROXY_FALLBACK_URL = 'http://8.134.124.64:3001/api/ocr';
+const OCR_DAILY_LIMIT_PER_CLIENT = parsePositiveInt(process.env.OCR_DAILY_LIMIT_PER_CLIENT, 100, 100000);
+const OCR_DAILY_LIMIT_PER_IP = parsePositiveInt(process.env.OCR_DAILY_LIMIT_PER_IP, 300, 100000);
+const OCR_DAILY_LIMIT_GLOBAL = parsePositiveInt(process.env.OCR_DAILY_LIMIT_GLOBAL, 800, 100000);
+
+function hasLocalOcrKeys(): boolean {
+  const apiKey = process.env.VITE_OCR_API_KEY;
+  const secretKey = process.env.VITE_OCR_SECRET_KEY;
+  return Boolean(
+    apiKey &&
+      secretKey &&
+      apiKey !== 'your_baidu_ocr_api_key' &&
+      secretKey !== 'your_baidu_ocr_secret_key'
+  );
+}
+
+function ocrProxyUrl(): string {
+  const configured = String(process.env.OCR_PROXY_URL || '').trim();
+  if (configured) return configured;
+  return hasLocalOcrKeys() ? '' : OCR_PROXY_FALLBACK_URL;
+}
+
+function beijingDateKey(): string {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+const ocrQuota = {
+  date: '',
+  total: 0,
+  byClient: new Map<string, number>(),
+  byIp: new Map<string, number>(),
+};
+
+function reserveOcrQuota(clientId: string, ip: string): { ok: boolean; reason?: 'client' | 'ip' | 'global' } {
+  const today = beijingDateKey();
+  if (ocrQuota.date !== today) {
+    ocrQuota.date = today;
+    ocrQuota.total = 0;
+    ocrQuota.byClient.clear();
+    ocrQuota.byIp.clear();
+  }
+  const usedByClient = ocrQuota.byClient.get(clientId) || 0;
+  if (usedByClient >= OCR_DAILY_LIMIT_PER_CLIENT) return { ok: false, reason: 'client' };
+  const usedByIp = ocrQuota.byIp.get(ip) || 0;
+  if (usedByIp >= OCR_DAILY_LIMIT_PER_IP) return { ok: false, reason: 'ip' };
+  if (ocrQuota.total >= OCR_DAILY_LIMIT_GLOBAL) return { ok: false, reason: 'global' };
+  ocrQuota.byClient.set(clientId, usedByClient + 1);
+  ocrQuota.byIp.set(ip, usedByIp + 1);
+  ocrQuota.total += 1;
+  return { ok: true };
+}
+
+function requestIp(req: express.Request): string {
+  return String(req.ip || req.socket.remoteAddress || 'unknown');
+}
+
+/**
+ * 本地没有百度密钥时，把 OCR 请求转发到共享服务。
+ * X-OCR-Proxy 防止服务端自己没配密钥时形成回环。
+ */
+async function proxyOcrRequest(
+  req: express.Request,
+  res: express.Response,
+  imageBase64: string,
+  clientId: string,
+  startedAt: number
+): Promise<void> {
+  const target = ocrProxyUrl();
+  if (!target || req.get('X-OCR-Proxy') === '1') {
+    res.status(503).json({ error: 'OCR 服务未配置，请联系管理员', code: 'OCR_NOT_CONFIGURED' });
+    return;
+  }
+
+  const forwardClientId = CLIENT_ID_PATTERN.test(clientId) ? clientId : 'ocrproxy00000000';
+  try {
+    const upstream = await axios.post(
+      target,
+      { imageBase64 },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Client-Id': forwardClientId,
+          'X-OCR-Proxy': '1',
+        },
+        timeout: 45000,
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        validateStatus: () => true,
+      }
+    );
+    console.log(
+      `[OCR] 代理 status=${upstream.status} client=${clientId} elapsed=${Date.now() - startedAt}ms`
+    );
+    res.status(upstream.status).json(upstream.data);
+  } catch (error) {
+    console.error(`[OCR] 代理失败 client=${clientId} elapsed=${Date.now() - startedAt}ms`, error);
+    res.status(502).json({ error: 'OCR 服务暂时不可用，请稍后重试', code: 'OCR_PROXY_FAILED' });
+  }
 }
 
 // 初始化数据库
@@ -487,11 +839,11 @@ async function getBaiduAccessToken(): Promise<string> {
   const secretKey = process.env.VITE_OCR_SECRET_KEY;
 
   if (!apiKey || apiKey === 'your_baidu_ocr_api_key') {
-    throw new Error('请先在 .env 文件中配置 OCR_API_KEY');
+    throw new Error('OCR 服务未配置：请在服务器 .env 中设置 VITE_OCR_API_KEY');
   }
 
   if (!secretKey || secretKey === 'your_baidu_ocr_secret_key') {
-    throw new Error('请先在 .env 文件中配置 OCR_SECRET_KEY');
+    throw new Error('OCR 服务未配置：请在服务器 .env 中设置 VITE_OCR_SECRET_KEY');
   }
 
   if (cachedAccessToken && Date.now() < tokenExpireTime) {
@@ -540,6 +892,25 @@ app.post('/api/ocr', async (req, res) => {
         error: `图片过大（Base64 约 ${(sizeBytes / 1024 / 1024).toFixed(1)}MB，百度限制 4MB），请压缩或降低分辨率后重试`,
         code: 'IMAGE_TOO_LARGE',
       });
+    }
+
+    // 本机没有百度密钥（公开安装包）：转发到共享 OCR 服务
+    if (!hasLocalOcrKeys()) {
+      await proxyOcrRequest(req, res, imageBase64, clientId, startedAt);
+      return;
+    }
+
+    // 服务端共享 OCR 加每日限额，避免公开接口被刷爆百度额度；
+    // 桌面版本机（HOST=127.0.0.1）用自己的密钥，不受共享限额影响。
+    if (process.env.HOST !== '127.0.0.1') {
+      const quota = reserveOcrQuota(clientId, requestIp(req));
+      if (!quota.ok) {
+        console.warn(`[OCR] 超出每日限额 reason=${quota.reason} client=${clientId} ip=${requestIp(req)}`);
+        return res.status(429).json({
+          error: '今日 OCR 识别次数已用完，请明天再试',
+          code: 'OCR_RATE_LIMITED',
+        });
+      }
     }
 
     const accessToken = await getBaiduAccessToken();
@@ -685,7 +1056,90 @@ const IPA_CHARS =
 
 const VOWEL_OR_LETTER = /[a-zA-Zɑæɒɔəɛɜɪʊʌɐɘɵɤɯɰʉɨʏɚɝ]/;
 
-/** 清洗音标格式：去掉可省略音括号，统一用 / / 包裹 */
+function toTextbookPhonetic(value: string): string {
+  let result = value;
+  for (const [pattern, replacement] of TEXTBOOK_IPA_REPLACEMENTS) {
+    result = result.replace(pattern, replacement);
+  }
+  return result;
+}
+
+/** 按单词应用教材写法修正，缺省字段保留原值 */
+function applyTextbookOverride(
+  word: string,
+  phonetic: string,
+  phoneticUK: string,
+  phoneticUS: string
+): { phonetic: string; phoneticUK: string; phoneticUS: string } {
+  const key = word.trim().toLowerCase().replace(/\s+/g, ' ');
+  const override = TEXTBOOK_PHONETIC_OVERRIDES[key];
+  const clean = (value: string) => (isMisattributedPhonetic(word, value) ? '' : value);
+  if (!override) {
+    return {
+      phonetic: clean(phonetic),
+      phoneticUK: clean(phoneticUK),
+      phoneticUS: clean(phoneticUS),
+    };
+  }
+  return {
+    phonetic: override.phonetic ?? clean(phonetic),
+    phoneticUK: override.phoneticUK ?? clean(phoneticUK),
+    phoneticUS: override.phoneticUS ?? clean(phoneticUS),
+  };
+}
+
+/**
+ * 把历史库里的音标统一为教材印刷写法。
+ * 早期数据来自 Free Dictionary API，含 ɹ/ɡ/ɛ/ɚ 及音节分隔点，读缓存时既影响显示，
+ * 也会让「已规范化」校验失败、反复请求第三方；启动时一次性清洗。
+ */
+function migratePhoneticNotation() {
+  let changed = 0;
+  for (const table of ['word_info', 'wordbook']) {
+    const rows = dbQueryAll(
+      `SELECT id, word, phonetic, phonetic_uk, phonetic_us FROM ${table}`
+    ) as any[];
+    for (const row of rows) {
+      const raw = {
+        phonetic: String(row.phonetic ?? ''),
+        phoneticUK: String(row.phonetic_uk ?? ''),
+        phoneticUS: String(row.phonetic_us ?? ''),
+      };
+      // 残缺/非法音标保留原样，避免迁移把数据清空
+      const cleaned = {
+        phonetic: raw.phonetic ? normalizePhonetic(raw.phonetic) || raw.phonetic : '',
+        phoneticUK: raw.phoneticUK
+          ? normalizePhonetic(raw.phoneticUK) || raw.phoneticUK
+          : '',
+        phoneticUS: raw.phoneticUS
+          ? normalizePhonetic(raw.phoneticUS) || raw.phoneticUS
+          : '',
+      };
+      const next = applyTextbookOverride(
+        String(row.word ?? ''),
+        cleaned.phonetic,
+        cleaned.phoneticUK,
+        cleaned.phoneticUS
+      );
+      if (
+        next.phonetic !== raw.phonetic ||
+        next.phoneticUK !== raw.phoneticUK ||
+        next.phoneticUS !== raw.phoneticUS
+      ) {
+        dbRun(
+          `UPDATE ${table} SET phonetic = ?, phonetic_uk = ?, phonetic_us = ? WHERE id = ?`,
+          [next.phonetic, next.phoneticUK, next.phoneticUS, row.id]
+        );
+        changed += 1;
+      }
+    }
+  }
+  if (changed > 0) {
+    console.log(`[PhoneticMigration] 已把 ${changed} 条音标统一为教材写法`);
+  }
+}
+
+/** 清洗音标格式：去掉可省略音括号，统一为教材写法，并用 / / 包裹 */
 function normalizePhonetic(raw: string): string {
   if (!raw || typeof raw !== 'string') return '';
   let cleaned = raw.trim();
@@ -694,6 +1148,7 @@ function normalizePhonetic(raw: string): string {
   // 去掉首尾的方括号或斜杠，再统一加 /
   cleaned = cleaned.replace(/^[\[\/]+|[\]\/]+$/g, '').trim();
   cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  cleaned = toTextbookPhonetic(cleaned);
   // FreeDict 偶尔返回 "-mɪnt" 这种残缺音标，不能当成完整音标
   if (!cleaned || cleaned.startsWith('-') || cleaned.endsWith('-')) return '';
   return `/${cleaned}/`;
@@ -715,33 +1170,58 @@ function isValidPhonetic(raw: string): boolean {
 
 // ── 音标数据源 ──
 
+/** 归一化词条拼写，用于确认数据源返回的确实是查询词，避免错词音标 */
+function normalizeWordKey(value: unknown): string {
+  return String(value || '').toLowerCase().replace(/[^a-z]/g, '');
+}
+
+/** 音标源统一返回结构：phonetic 为展示兜底，uk/us 用于区分英美发音 */
+interface PhoneticCandidates {
+  phonetic: string;
+  phoneticUK: string;
+  phoneticUS: string;
+  source: string;
+}
+
+const EMPTY_PHONETIC: PhoneticCandidates = { phonetic: '', phoneticUK: '', phoneticUS: '', source: '' };
+
 /**
  * 从 Free Dictionary API 获取音标（优先英式）
  */
-async function fetchPhoneticFromFreeDict(word: string): Promise<{ phonetic: string; source: string }> {
+async function fetchPhoneticFromFreeDict(word: string): Promise<PhoneticCandidates> {
   try {
     const response = await fetchWithRetry(
       `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`
     );
     const data = response.data;
-    if (!Array.isArray(data) || data.length === 0) return { phonetic: '', source: '' };
+    if (!Array.isArray(data) || data.length === 0) return { ...EMPTY_PHONETIC };
 
     const entry = data[0];
-    // 优先取 phonetics 中 audio 包含 'uk' 的英式音标
-    if (entry.phonetics?.length > 0) {
-      const ukPhonetic = entry.phonetics.find((p: any) =>
-        p.audio && typeof p.audio === 'string' && p.audio.includes('-uk') && p.text
-      );
-      if (ukPhonetic?.text) return { phonetic: normalizePhonetic(ukPhonetic.text), source: 'FreeDict(UK)' };
-
-      const anyPhonetic = entry.phonetics.find((p: any) => p.text);
-      if (anyPhonetic?.text) return { phonetic: normalizePhonetic(anyPhonetic.text), source: 'FreeDict' };
+    // 返回词条必须与查询词一致，否则可能是近似词/词形变化，音标不可信
+    if (normalizeWordKey(entry?.word) !== normalizeWordKey(word)) {
+      return { ...EMPTY_PHONETIC };
     }
 
-    if (entry.phonetic) return { phonetic: normalizePhonetic(entry.phonetic), source: 'FreeDict' };
-    return { phonetic: '', source: '' };
+    const phonetics: any[] = Array.isArray(entry.phonetics) ? entry.phonetics : [];
+    const pickByAudio = (marker: string) =>
+      normalizePhonetic(
+        phonetics.find(
+          (p: any) => p?.text && typeof p.audio === 'string' && p.audio.includes(marker)
+        )?.text || ''
+      );
+    const phoneticUK = pickByAudio('-uk');
+    const phoneticUS = pickByAudio('-us');
+    const anyPhonetic = normalizePhonetic(
+      (typeof entry.phonetic === 'string' && entry.phonetic) ||
+        (phonetics.find((p: any) => p?.text)?.text as string) ||
+        ''
+    );
+
+    const phonetic = phoneticUK || anyPhonetic;
+    if (!phonetic && !phoneticUK && !phoneticUS) return { ...EMPTY_PHONETIC };
+    return { phonetic, phoneticUK, phoneticUS, source: phoneticUK ? 'FreeDict(UK)' : 'FreeDict' };
   } catch {
-    return { phonetic: '', source: '' };
+    return { ...EMPTY_PHONETIC };
   }
 }
 
@@ -771,24 +1251,44 @@ function extractTrsTexts(trs: any[]): string[] {
 /**
  * 从有道词典获取音标和中译
  */
-async function fetchFromYoudao(word: string): Promise<{ phonetic: string; translation: string; source: string }> {
+async function fetchFromYoudao(
+  word: string
+): Promise<PhoneticCandidates & { translation: string }> {
   try {
     const response = await fetchWithRetry('https://dict.youdao.com/jsonapi', {
       params: { jsonversion: 2, client: 'mobile', q: word },
     });
     const data = response.data;
     let phonetic = '';
+    let phoneticUK = '';
+    let phoneticUS = '';
     let translation = '';
 
     // 音标：有道实际把音标放在 ec.word[0].ukphone / usphone，symbol.ph_en 多数情况为空
     const ecWord = data.ec?.word?.[0];
-    if (ecWord?.ukphone) phonetic = normalizePhonetic(ecWord.ukphone);
-    else if (ecWord?.usphone) phonetic = normalizePhonetic(ecWord.usphone);
+    // 有道会为近似拼写返回纠正后的词条；词条与查询词不一致时不采用其音标，
+    // 避免把别的单词的读音挂到当前词上。
+    const returnPhrase = ecWord?.['return-phrase'];
+    const phraseText =
+      typeof returnPhrase === 'string'
+        ? returnPhrase
+        : String(returnPhrase?.l?.i ?? '');
+    if (phraseText && normalizeWordKey(phraseText) !== normalizeWordKey(word)) {
+      return { ...EMPTY_PHONETIC, translation: '' };
+    }
+    if (ecWord?.ukphone) phoneticUK = normalizePhonetic(ecWord.ukphone);
+    if (ecWord?.usphone) phoneticUS = normalizePhonetic(ecWord.usphone);
+    phonetic = phoneticUK || phoneticUS;
 
     // 兼容旧版返回结构
     if (!phonetic && data.symbol) {
-      if (data.symbol.ph_en) phonetic = normalizePhonetic(data.symbol.ph_en);
-      else if (data.symbol.ph_am) phonetic = normalizePhonetic(data.symbol.ph_am);
+      if (data.symbol.ph_en) {
+        phoneticUK = normalizePhonetic(data.symbol.ph_en);
+        phonetic = phoneticUK;
+      } else if (data.symbol.ph_am) {
+        phoneticUS = normalizePhonetic(data.symbol.ph_am);
+        phonetic = phoneticUS;
+      }
     }
 
     // 中译
@@ -801,31 +1301,53 @@ async function fetchFromYoudao(word: string): Promise<{ phonetic: string; transl
       if (typeof t === 'string' && /[\u4e00-\u9fa5]/.test(t)) translation = t;
     }
 
-    return { phonetic, translation, source: phonetic ? 'Youdao' : '' };
+    return { phonetic, phoneticUK, phoneticUS, translation, source: phonetic ? 'Youdao' : '' };
   } catch {
-    return { phonetic: '', translation: '', source: '' };
+    return { ...EMPTY_PHONETIC, translation: '' };
   }
 }
 
 /**
  * 从剑桥词典获取音标（HTML 爬取）
  */
-async function fetchPhoneticFromCambridge(word: string): Promise<{ phonetic: string; source: string }> {
+async function fetchPhoneticFromCambridge(word: string): Promise<PhoneticCandidates> {
   try {
+    // 多词词组在剑桥使用连字符路径：in-front-of
+    const slug = encodeURIComponent(word).replace(/%20/g, '-');
     const response = await fetchWithRetry(
-      `https://dictionary.cambridge.org/dictionary/english/${encodeURIComponent(word)}`,
+      `https://dictionary.cambridge.org/dictionary/english/${slug}`,
       { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } }
     );
-    const html = typeof response.data === 'string' ? response.data : '';
+    let html = typeof response.data === 'string' ? response.data : '';
+    if (!html) return { ...EMPTY_PHONETIC };
+
+    // 页面底部 “Word of the Day / 推荐词条” 区块同样带 ipa，但属于别的词条。
+    // 曾经因此把当日推荐词（如 amplify）的音标错误返回给 “in front of” 等词组。
+    const wotdIndex = html.search(/Word of the Day/);
+    if (wotdIndex > 0) html = html.slice(0, wotdIndex);
+
+    // 只解析 h1 之后的词条正文，并确认 h1 包含查询词，防止跳转到近似词条
+    const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/);
+    if (!h1Match || h1Match.index === undefined) return { ...EMPTY_PHONETIC };
+    const h1Text = h1Match[1].replace(/<[^>]+>/g, ' ');
+    if (!normalizeWordKey(h1Text).includes(normalizeWordKey(word))) {
+      return { ...EMPTY_PHONETIC };
+    }
+    const entryHtml = html.slice(h1Match.index);
+
     // 英式音标 class: ipa dipa lpr-2 lpl-1, 美式: ipa dipa lpr-1 lpl-1
-    const ukMatch = html.match(/<span class="[^"]*ipa[^"]*lpr-2[^"]*">([^<]+)<\/span>/);
-    const usMatch = html.match(/<span class="[^"]*ipa[^"]*lpr-1[^"]*">([^<]+)<\/span>/);
-    const anyMatch = html.match(/<span class="[^"]*ipa[^"]*">([^<]+)<\/span>/);
-    const raw = ukMatch?.[1] || usMatch?.[1] || anyMatch?.[1] || '';
-    if (raw) return { phonetic: normalizePhonetic(raw), source: 'Cambridge' };
-    return { phonetic: '', source: '' };
+    const ukMatch = entryHtml.match(/<span class="[^"]*ipa[^"]*lpr-2[^"]*">([^<]+)<\/span>/);
+    const usMatch = entryHtml.match(/<span class="[^"]*ipa[^"]*lpr-1[^"]*">([^<]+)<\/span>/);
+    const anyMatch = entryHtml.match(/<span class="[^"]*ipa[^"]*">([^<]+)<\/span>/);
+    // 剑桥用 “·” 分词音节，替换为点号以通过音标字符校验
+    const clean = (value?: string) => (value ? normalizePhonetic(value.replace(/·/g, '.')) : '');
+    const phoneticUK = clean(ukMatch?.[1]);
+    const phoneticUS = clean(usMatch?.[1]);
+    const phonetic = phoneticUK || phoneticUS || clean(anyMatch?.[1]);
+    if (!phonetic && !phoneticUK && !phoneticUS) return { ...EMPTY_PHONETIC };
+    return { phonetic, phoneticUK, phoneticUS, source: 'Cambridge' };
   } catch {
-    return { phonetic: '', source: '' };
+    return { ...EMPTY_PHONETIC };
   }
 }
 
@@ -835,29 +1357,122 @@ async function fetchPhoneticFromCambridge(word: string): Promise<{ phonetic: str
  * 并行请求 FreeDict / 有道 / 剑桥，取第一个合法结果。
  * 英式音标优先，非英式也接受但降级标记。
  */
-async function fetchPhoneticParallel(word: string): Promise<{ phonetic: string; source: string }> {
+async function fetchPhoneticParallel(word: string): Promise<PhoneticCandidates> {
   // 并行启动三个源
   const freeDictP = fetchPhoneticFromFreeDict(word);
-  const youdaoP = fetchFromYoudao(word).then(r => ({ phonetic: r.phonetic, source: r.source }));
+  const youdaoP = fetchFromYoudao(word);
   const cambridgeP = fetchPhoneticFromCambridge(word);
 
   // 按可靠性排序收集
   const results = await Promise.allSettled([freeDictP, youdaoP, cambridgeP]);
-  const valid: { phonetic: string; source: string }[] = [];
+  const valid: PhoneticCandidates[] = [];
 
   for (const r of results) {
-    if (r.status === 'fulfilled' && r.value.phonetic && isValidPhonetic(r.value.phonetic)) {
-      valid.push(r.value);
-    }
+    if (r.status !== 'fulfilled') continue;
+    const value = r.value;
+    const cleaned: PhoneticCandidates = {
+      phonetic: value.phonetic && isValidPhonetic(value.phonetic) ? value.phonetic : '',
+      phoneticUK: value.phoneticUK && isValidPhonetic(value.phoneticUK) ? value.phoneticUK : '',
+      phoneticUS: value.phoneticUS && isValidPhonetic(value.phoneticUS) ? value.phoneticUS : '',
+      source: value.source,
+    };
+    if (cleaned.phonetic || cleaned.phoneticUK || cleaned.phoneticUS) valid.push(cleaned);
   }
 
-  if (valid.length === 0) return { phonetic: '', source: '' };
+  if (valid.length === 0) return { ...EMPTY_PHONETIC };
 
-  // 优先选英式来源
-  const ukPreferred = valid.find(v => v.source.includes('UK') || v.source === 'Cambridge');
-  if (ukPreferred) return ukPreferred;
+  // 优先选英式来源；剑桥依赖页面抓取，结构易变，仅作为最后兜底
+  const ukPreferred = valid.find((v) => v.source.includes('UK'));
+  const chosen = ukPreferred ?? valid.find((v) => v.source !== 'Cambridge') ?? valid[0];
+  // 英美音标各取第一个合法值（valid 已按 FreeDict → 有道 → 剑桥排序）
+  const pick = (field: 'phoneticUK' | 'phoneticUS') =>
+    valid.map((v) => v[field]).find((value) => Boolean(value)) || '';
 
-  return valid[0];
+  return {
+    phonetic: chosen.phonetic || pick('phoneticUK') || pick('phoneticUS'),
+    phoneticUK: pick('phoneticUK'),
+    phoneticUS: pick('phoneticUS'),
+    source: chosen.source,
+  };
+}
+
+// ── 音标懒补 ──
+
+/** 正在后台补查英美音标的单词，避免同一请求重复触发 */
+const accentEnrichPending = new Set<string>();
+
+/**
+ * 旧缓存只有一条 phonetic 时，后台补查英/美音标并回写。
+ * 不阻塞当前请求；最多 3 个并发，失败下次访问再试。
+ */
+function enrichAccentsInBackground(word: string) {
+  // 缓存键保留大小写，与查询/回写保持一致
+  const key = word.trim();
+  if (!key || key.includes(' ')) return;
+  if (accentEnrichPending.has(key) || accentEnrichPending.size >= 3) return;
+  accentEnrichPending.add(key);
+  void fetchPhoneticParallel(key)
+    .then((result) => {
+      const final = applyTextbookOverride(key, result.phonetic, result.phoneticUK, result.phoneticUS);
+      if (!final.phoneticUK && !final.phoneticUS) return;
+      dbRun(
+        `UPDATE word_info SET
+           phonetic_uk = CASE WHEN ? != '' THEN ? ELSE phonetic_uk END,
+           phonetic_us = CASE WHEN ? != '' THEN ? ELSE phonetic_us END,
+           updated_at = datetime('now', 'localtime')
+         WHERE word = ?`,
+        [final.phoneticUK, final.phoneticUK, final.phoneticUS, final.phoneticUS, key]
+      );
+    })
+    .catch(() => {
+      // 后台补查失败不影响正常请求
+    })
+    .finally(() => accentEnrichPending.delete(key));
+}
+
+/**
+ * 启动后分批补齐旧缓存缺失的英美音标（2 路并发，失败跳过，不影响正常请求）。
+ * 老版本只缓存了一条 phonetic，导致生词本里已有单词无法显示发音切换。
+ */
+async function backfillMissingAccents() {
+  const rows = dbQueryAll(
+    `SELECT word FROM word_info
+     WHERE phonetic != '' AND word NOT LIKE '% %'
+       AND COALESCE(phonetic_uk, '') = '' AND COALESCE(phonetic_us, '') = ''`
+  );
+  const queue = rows.map((row: any) => String(row.word));
+  if (queue.length === 0) return;
+  console.log(`[AccentBackfill] 开始补齐 ${queue.length} 个旧词条的英美音标`);
+
+  const worker = async () => {
+    while (queue.length > 0) {
+      const word = queue.shift();
+      if (!word) break;
+      if (accentEnrichPending.has(word)) continue;
+      accentEnrichPending.add(word);
+      try {
+        const result = await fetchPhoneticParallel(word);
+        const final = applyTextbookOverride(word, result.phonetic, result.phoneticUK, result.phoneticUS);
+        if (final.phoneticUK || final.phoneticUS) {
+          dbRun(
+            `UPDATE word_info SET
+               phonetic_uk = CASE WHEN ? != '' THEN ? ELSE phonetic_uk END,
+               phonetic_us = CASE WHEN ? != '' THEN ? ELSE phonetic_us END,
+               updated_at = datetime('now', 'localtime')
+             WHERE word = ?`,
+            [final.phoneticUK, final.phoneticUK, final.phoneticUS, final.phoneticUS, word]
+          );
+        }
+      } catch {
+        // 单个词失败不影响后续
+      } finally {
+        accentEnrichPending.delete(word);
+      }
+    }
+  };
+
+  await Promise.all([worker(), worker()]);
+  console.log('[AccentBackfill] 完成');
 }
 
 // ── 中译 ──
@@ -937,12 +1552,22 @@ function simplifyTranslation(raw: string): string {
 
 /** 获取中译：百度 → 有道，并统一压缩为适合中小学生的释义 */
 async function fetchTranslation(word: string): Promise<string> {
+  // 含大写的词（China/March/Polish）大小写会改变词义，机器翻译不区分，
+  // 优先用区分大小写的词典释义
+  const youdaoFirst = word !== word.toLowerCase() ? await fetchFromYoudao(word) : null;
+  if (youdaoFirst?.translation && hasChinese(youdaoFirst.translation)) {
+    return (
+      simplifyTranslation(youdaoFirst.translation) ||
+      [...youdaoFirst.translation].slice(0, 20).join("")
+    );
+  }
+
   const baiduTrans = await translateWithBaidu(word);
   if (baiduTrans && hasChinese(baiduTrans)) {
     return simplifyTranslation(baiduTrans) || [...baiduTrans].slice(0, 20).join("");
   }
 
-  const youdaoResult = await fetchFromYoudao(word);
+  const youdaoResult = youdaoFirst ?? (await fetchFromYoudao(word));
   if (youdaoResult.translation && hasChinese(youdaoResult.translation)) {
     return (
       simplifyTranslation(youdaoResult.translation) ||
@@ -1119,30 +1744,46 @@ const wordDictionary: Record<string, { phonetic: string; translation: string }> 
   'run away': { phonetic: '/rʌn əˈweɪ/', translation: '逃跑；跑开' },
 };
 
-async function getWordInfo(word: string): Promise<{ phonetic: string; translation: string }> {
+async function getWordInfo(
+  word: string
+): Promise<{ phonetic: string; phoneticUK: string; phoneticUS: string; translation: string }> {
   const lowerWord = word.toLowerCase();
 
-  // 1. 硬编码词典（最快路径）
-  if (wordDictionary[lowerWord]) {
-    const entry = wordDictionary[lowerWord];
+  // 单复数被拼成的假词组（apple apples / apple pl. apples）不应进入词典缓存
+  if (isNoisePhrase(lowerWord)) {
+    return { phonetic: '', phoneticUK: '', phoneticUS: '', translation: '' };
+  }
+
+  // 1. 硬编码词典（最快路径）：只存单条音标，无法区分英美。
+  // 词典键全为小写，只有全小写词才可命中，避免把 china（瓷器）当成 China（中国）。
+  const dictEntry = word === lowerWord ? wordDictionary[lowerWord] : undefined;
+  if (dictEntry) {
+    // 硬编码词表里大量英式 "(r)" 写法，统一按 normalize 规则清洗
+    const dictPhonetic = normalizePhonetic(dictEntry.phonetic) || dictEntry.phonetic;
+    const dictOverride = applyTextbookOverride(lowerWord, dictPhonetic, '', '');
     return {
-      // 硬编码词表里大量英式 "(r)" 写法，统一按 normalize 规则清洗
-      phonetic: normalizePhonetic(entry.phonetic) || entry.phonetic,
-      translation: simplifyTranslation(entry.translation) || entry.translation,
+      phonetic: dictOverride.phonetic,
+      phoneticUK: dictOverride.phoneticUK,
+      phoneticUS: dictOverride.phoneticUS,
+      translation: simplifyTranslation(dictEntry.translation) || dictEntry.translation,
     };
   }
 
   const isPhrase = word.includes(' ');
   let phonetic = '';
+  let phoneticUK = '';
+  let phoneticUS = '';
   let translation = '';
 
   // 2. 并行获取音标和翻译（音标三源竞速，翻译双源兜底）
   const [phoneticResult, translationResult] = await Promise.all([
-    fetchPhoneticParallel(word).then(r => r.phonetic).catch(() => ''),
+    fetchPhoneticParallel(word).catch(() => ({ ...EMPTY_PHONETIC })),
     fetchTranslation(word).catch(() => ''),
   ]);
 
-  phonetic = phoneticResult;
+  phonetic = phoneticResult.phonetic;
+  phoneticUK = phoneticResult.phoneticUK;
+  phoneticUS = phoneticResult.phoneticUS;
   translation = translationResult;
 
   // 3. 音标校验：如果返回的音标不合法，清空
@@ -1150,49 +1791,69 @@ async function getWordInfo(word: string): Promise<{ phonetic: string; translatio
     console.warn(`[PhoneticValidation] "${word}" got invalid phonetic: "${phonetic}", discarding`);
     phonetic = '';
   }
+  if (phoneticUK && !isValidPhonetic(phoneticUK)) phoneticUK = '';
+  if (phoneticUS && !isValidPhonetic(phoneticUS)) phoneticUS = '';
 
-  // 4. 词组处理：如果没有音标，逐词拼接
+  // 4. 词组处理：如果没有音标，逐词拼接（英美音标也按组成词拼接）
   if (!phonetic && isPhrase) {
     const words = word.split(/\s+/);
-    const phonetics: string[] = [];
+
+    type Part = { any: string; uk: string; us: string };
+    // 组成词同样先统一为教材写法，再拼成词组音标
+    const strip = (value: string) => normalizePhonetic(value).replace(/[\/\[\]]/g, '').trim();
 
     // 对每个组成词并行查音标
-    const wordPromises = words.map(async (w) => {
+    const wordPromises = words.map(async (w): Promise<Part> => {
       const lowerW = w.toLowerCase();
+      // 硬编码词典只有小写词条；音标本身不分大小写含义，借用无妨
       if (wordDictionary[lowerW]) {
-        const clean = wordDictionary[lowerW].phonetic.replace(/[\/\[\]()]/g, '').trim();
-        if (clean) return clean;
+        const clean = strip(wordDictionary[lowerW].phonetic);
+        return { any: clean, uk: '', us: '' };
       }
       // 其次查 word_info 缓存，避免对同一组成词反复请求网络
-      const cachedPhonetic = dbQueryAll(
-        'SELECT phonetic FROM word_info WHERE word = ?',
-        [lowerW]
-      )[0]?.phonetic;
-      if (cachedPhonetic && isValidPhonetic(cachedPhonetic)) {
-        return cachedPhonetic.replace(/[\/\[\]]/g, '').trim();
+      // 优先精确匹配原词形，兼容旧缓存（全小写）时再回退小写键
+      const cached =
+        dbQueryAll(
+          'SELECT phonetic, phonetic_uk, phonetic_us FROM word_info WHERE word = ?',
+          [w]
+        )[0] ||
+        (w !== lowerW
+          ? dbQueryAll(
+              'SELECT phonetic, phonetic_uk, phonetic_us FROM word_info WHERE word = ?',
+              [lowerW]
+            )[0]
+          : undefined);
+      if (cached?.phonetic && isValidPhonetic(cached.phonetic)) {
+        return {
+          any: strip(cached.phonetic),
+          uk: cached.phonetic_uk && isValidPhonetic(cached.phonetic_uk) ? strip(cached.phonetic_uk) : '',
+          us: cached.phonetic_us && isValidPhonetic(cached.phonetic_us) ? strip(cached.phonetic_us) : '',
+        };
       }
       const result = await fetchPhoneticParallel(w);
-      if (result.phonetic) {
-        return result.phonetic.replace(/[\/\[\]]/g, '').trim();
-      }
-      return '';
+      return {
+        any: result.phonetic ? strip(result.phonetic) : '',
+        uk: result.phoneticUK ? strip(result.phoneticUK) : '',
+        us: result.phoneticUS ? strip(result.phoneticUS) : '',
+      };
     });
 
     const parts = await Promise.all(wordPromises);
-    for (const p of parts) {
-      if (p) phonetics.push(p);
-    }
-
-    if (phonetics.length > 0) {
-      phonetic = `/${phonetics.join(' ')}/`;
+    const anyParts = parts.map((p) => p.any).filter(Boolean);
+    if (anyParts.length > 0) {
+      phonetic = `/${anyParts.join(' ')}/`;
+      // 所有组成词都有对应口音音标时才拼接，避免缺词导致音标不完整
+      if (parts.every((p) => p.uk)) phoneticUK = `/${parts.map((p) => p.uk).join(' ')}/`;
+      if (parts.every((p) => p.us)) phoneticUS = `/${parts.map((p) => p.us).join(' ')}/`;
     }
   }
 
-  // 5. 词组翻译后备：用组成词中第一个已知词的解释
+  // 5. 词组翻译后备：用组成词中第一个已知词的解释（词库全小写，大写词不借用）
   if (!translation && isPhrase) {
-    for (const w of lowerWord.split(/\s+/)) {
-      if (wordDictionary[w]) {
-        translation = wordDictionary[w].translation;
+    for (const w of word.split(/\s+/)) {
+      const dict = w === w.toLowerCase() ? wordDictionary[w] : undefined;
+      if (dict) {
+        translation = dict.translation;
         break;
       }
     }
@@ -1203,8 +1864,14 @@ async function getWordInfo(word: string): Promise<{ phonetic: string; translatio
     console.warn(`[PhoneticValidation:FINAL] "${word}" phonetic invalid: "${phonetic}"`);
     phonetic = '';
   }
+  if (phoneticUK && !isValidPhonetic(phoneticUK)) phoneticUK = '';
+  if (phoneticUS && !isValidPhonetic(phoneticUS)) phoneticUS = '';
 
-  return { phonetic, translation };
+  // 7. 少量数据源错误词按教材写法修正
+  return {
+    ...applyTextbookOverride(word, phonetic, phoneticUK, phoneticUS),
+    translation,
+  };
 }
 
 app.get('/api/words', async (req, res) => {
@@ -1214,21 +1881,38 @@ app.get('/api/words', async (req, res) => {
       return res.json([]);
     }
 
-    const results: { word: string; phonetic: string; translation: string }[] = [];
+    const results: {
+      word: string;
+      phonetic: string;
+      phoneticUK: string;
+      phoneticUS: string;
+      translation: string;
+    }[] = [];
 
     for (const word of words) {
-      const lowerWord = word.toLowerCase();
+      // 缓存键保留大小写：China（中国）与 china（瓷器）不能共用缓存
+      const cacheKey = word.trim();
 
-      const dbRows = dbQueryAll('SELECT phonetic, translation FROM word_info WHERE word = ?', [lowerWord]);
+      const dbRows = dbQueryAll(
+        'SELECT phonetic, phonetic_uk, phonetic_us, translation FROM word_info WHERE word = ?',
+        [cacheKey]
+      );
       const dbResult = dbRows[0];
 
       let phonetic = dbResult?.phonetic || '';
+      let phoneticUK = dbResult?.phonetic_uk || '';
+      let phoneticUS = dbResult?.phonetic_us || '';
       let translation = dbResult?.translation || '';
 
       // 数据库音标也需要校验：如果存了脏数据（含 "(r)" 等），触发重新查询
       const dbPhoneticValid =
         phonetic && isValidPhonetic(phonetic) && normalizePhonetic(phonetic) === phonetic;
       const dbTranslationValid = translation && hasChinese(translation);
+
+      // 缓存音标可用但缺少英美音标：后台补查一次，不阻塞本次请求
+      if (dbPhoneticValid && (!phoneticUK || !phoneticUS)) {
+        enrichAccentsInBackground(word);
+      }
 
       if (!dbPhoneticValid || !dbTranslationValid) {
         const info = await getWordInfo(word);
@@ -1239,22 +1923,40 @@ app.get('/api/words', async (req, res) => {
         if (!dbTranslationValid && info.translation && hasChinese(info.translation)) {
           translation = info.translation;
         }
+        // 英美音标只有本次真正查到时才覆盖，避免把已有数据清空
+        if (!phoneticUK && info.phoneticUK) phoneticUK = info.phoneticUK;
+        if (!phoneticUS && info.phoneticUS) phoneticUS = info.phoneticUS;
 
         // 回写数据库
         if (phonetic || translation) {
           dbRun(
-            `INSERT INTO word_info (word, phonetic, translation)
-             VALUES (?, ?, ?)
-             ON CONFLICT(word) DO UPDATE SET phonetic = excluded.phonetic, translation = excluded.translation, updated_at = datetime('now', 'localtime')`,
-            [lowerWord, phonetic, translation]
+            `INSERT INTO word_info (word, phonetic, phonetic_uk, phonetic_us, translation)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(word) DO UPDATE SET
+               phonetic = excluded.phonetic,
+               phonetic_uk = CASE WHEN excluded.phonetic_uk != '' THEN excluded.phonetic_uk ELSE word_info.phonetic_uk END,
+               phonetic_us = CASE WHEN excluded.phonetic_us != '' THEN excluded.phonetic_us ELSE word_info.phonetic_us END,
+               translation = excluded.translation,
+               updated_at = datetime('now', 'localtime')`,
+            [cacheKey, phonetic, phoneticUK, phoneticUS, translation]
           );
         }
       }
 
+      // 英美音标入库前统一清洗/校验
+      phoneticUK = normalizePhonetic(phoneticUK) || '';
+      phoneticUS = normalizePhonetic(phoneticUS) || '';
+
       // 旧缓存里是完整词典释义，返回前统一压缩，保证老数据立即变短
+      const final = applyTextbookOverride(
+        word,
+        normalizePhonetic(phonetic) || phonetic,
+        phoneticUK,
+        phoneticUS
+      );
       results.push({
         word,
-        phonetic: normalizePhonetic(phonetic) || phonetic,
+        ...final,
         translation: simplifyTranslation(translation) || translation,
       });
     }
@@ -1268,14 +1970,43 @@ app.get('/api/words', async (req, res) => {
 
 app.post('/api/words', async (req, res) => {
   try {
-    const wordInfos = req.body as { word: string; phonetic: string; translation: string }[];
+    const wordInfos = req.body as {
+      word: string;
+      phonetic: string;
+      phoneticUK?: string;
+      phoneticUS?: string;
+      translation: string;
+    }[];
 
     for (const wordInfo of wordInfos) {
+      const key = String(wordInfo.word ?? '').trim();
+      if (!key) continue;
+      const rawPhonetic = String(wordInfo.phonetic ?? '');
+      const rawPhoneticUK = String(wordInfo.phoneticUK ?? '');
+      const rawPhoneticUS = String(wordInfo.phoneticUS ?? '');
+      const final = applyTextbookOverride(
+        key,
+        normalizePhonetic(rawPhonetic) || rawPhonetic,
+        normalizePhonetic(rawPhoneticUK) || '',
+        normalizePhonetic(rawPhoneticUS) || ''
+      );
       dbRun(
-        `INSERT INTO word_info (word, phonetic, translation)
-         VALUES (?, ?, ?)
-         ON CONFLICT(word) DO UPDATE SET phonetic = excluded.phonetic, translation = excluded.translation, updated_at = datetime('now', 'localtime')`,
-        [wordInfo.word.toLowerCase(), wordInfo.phonetic, wordInfo.translation]
+        `INSERT INTO word_info (word, phonetic, phonetic_uk, phonetic_us, translation)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(word) DO UPDATE SET
+           phonetic = excluded.phonetic,
+           phonetic_uk = CASE WHEN excluded.phonetic_uk != '' THEN excluded.phonetic_uk ELSE word_info.phonetic_uk END,
+           phonetic_us = CASE WHEN excluded.phonetic_us != '' THEN excluded.phonetic_us ELSE word_info.phonetic_us END,
+           translation = excluded.translation,
+           updated_at = datetime('now', 'localtime')`,
+        [
+          // 保留大小写：China 与 china 是不同词条
+          key,
+          final.phonetic,
+          final.phoneticUK,
+          final.phoneticUS,
+          wordInfo.translation,
+        ]
       );
     }
 
@@ -1289,7 +2020,10 @@ app.post('/api/words', async (req, res) => {
 app.post('/api/recognition', async (req, res) => {
   try {
     const { imageName, imageSize, status, errorMessage } = req.body;
-    const words = Array.isArray(req.body?.words) ? req.body.words : [];
+    // 清洗：去掉单复数被拼在一起的假词组（apple apples），单数/复数本身各自保留
+    const words = (Array.isArray(req.body?.words) ? req.body.words : [])
+      .map((word: unknown) => String(word).trim())
+      .filter((word: string) => word && !isNoisePhrase(word));
 
     const cid = clientIdOf(res);
     const recordId = dbRun(
@@ -1400,10 +2134,10 @@ app.get('/api/recognition/words', (req, res) => {
       wordsByRecord.set(recordId, list);
     }
 
-    // word_info 以全小写存储，按小写建索引；缺缓存时留空，不触发联网查词
+    // 缓存键保留大小写；缺缓存时留空，不触发联网查词
     const infoMap = new Map<string, { phonetic: string; translation: string }>();
     for (const row of dbQueryAll('SELECT word, phonetic, translation FROM word_info')) {
-      infoMap.set(String(row.word).toLowerCase(), {
+      infoMap.set(String(row.word), {
         phonetic: row.phonetic || '',
         translation: row.translation || '',
       });
@@ -1432,8 +2166,10 @@ app.get('/api/recognition/words', (req, res) => {
         }
       }
 
-      for (const word of words) {
-        const info = infoMap.get(word.toLowerCase());
+      // 旧记录里可能存有单复数拼成的假词组，读取时不再返回
+      for (const word of words.filter((item) => !isNoisePhrase(item))) {
+        // 按原词形精确匹配，China 与 china 不互相借用释义
+        const info = infoMap.get(word);
         const translation = info?.translation || '';
         items.push({
           recordId: Number(record.id),
@@ -1481,6 +2217,9 @@ app.get('/api/recognition/:id', (req, res) => {
       }
     }
 
+    // 旧记录里可能存有单复数拼成的假词组，读取时不再返回
+    words = words.filter((word) => !isNoisePhrase(word));
+
     const inWordbook = new Set<string>(
       words.length > 0
         ? dbQueryAll(
@@ -1502,6 +2241,37 @@ app.get('/api/recognition/:id', (req, res) => {
   } catch (error) {
     console.error('Error fetching recognition detail:', error);
     res.status(500).json({ error: '获取识别详情失败' });
+  }
+});
+
+// 重命名识别记录。名称只改识别记录本身，历史列表、最近识别、导出都读取该字段，
+// 因此一次修改即可全局同步。
+app.patch('/api/recognition/:id', (req, res) => {
+  try {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
+
+    const name = String(req.body?.name ?? '').trim();
+    if (!name) return res.status(400).json({ error: '名称不能为空' });
+    if (name.length > 100) return res.status(400).json({ error: '名称不能超过 100 个字符' });
+
+    const cid = clientIdOf(res);
+    const record = dbQueryAll(
+      'SELECT id FROM recognition_record WHERE id = ? AND owner = ?',
+      [id, cid]
+    )[0];
+    if (!record) return res.status(404).json({ error: '识别记录不存在' });
+
+    dbRun('UPDATE recognition_record SET image_name = ? WHERE id = ? AND owner = ?', [
+      name,
+      id,
+      cid,
+    ]);
+
+    res.json({ success: true, id, imageName: name });
+  } catch (error) {
+    console.error('Error renaming recognition record:', error);
+    res.status(500).json({ error: '重命名识别记录失败' });
   }
 });
 
@@ -1568,12 +2338,40 @@ app.get('/api/wordbook', (req, res) => {
       [...params, pageSize, (page - 1) * pageSize]
     );
 
-    // 历史数据可能存了 "(r)" 音标或长释义，返回时统一清洗
-    const cleanedItems = items.map((item: any) => ({
-      ...item,
-      phonetic: normalizePhonetic(item.phonetic) || item.phonetic,
-      translation: simplifyTranslation(item.translation) || item.translation,
-    }));
+    // 旧生词本条目没有英美音标：优先借用 word_info 缓存，缺失时后台补查
+    if (items.length > 0 && items.some((item) => !item.phonetic_uk || !item.phonetic_us)) {
+      const wordList = [...new Set(items.map((item) => String(item.word)))];
+      const accentRows = dbQueryAll(
+        `SELECT word, phonetic_uk, phonetic_us FROM word_info WHERE word IN (${wordList
+          .map(() => '?')
+          .join(',')})`,
+        wordList
+      );
+      const accentMap = new Map(accentRows.map((row: any) => [row.word, row]));
+      for (const item of items) {
+        const extra = accentMap.get(item.word);
+        if (!item.phonetic_uk && extra?.phonetic_uk) item.phonetic_uk = extra.phonetic_uk;
+        if (!item.phonetic_us && extra?.phonetic_us) item.phonetic_us = extra.phonetic_us;
+        if (!item.phonetic_uk || !item.phonetic_us) enrichAccentsInBackground(item.word);
+      }
+    }
+
+    // 历史数据可能存了 "(r)" 音标或长释义，返回时统一清洗为教材写法
+    const cleanedItems = items.map((item: any) => {
+      const final = applyTextbookOverride(
+        String(item.word ?? ''),
+        normalizePhonetic(item.phonetic) || item.phonetic,
+        normalizePhonetic(item.phonetic_uk) || '',
+        normalizePhonetic(item.phonetic_us) || ''
+      );
+      return {
+        ...item,
+        phonetic: final.phonetic,
+        phonetic_uk: final.phoneticUK,
+        phonetic_us: final.phoneticUS,
+        translation: simplifyTranslation(item.translation) || item.translation,
+      };
+    });
 
     res.json({ items: cleanedItems, total: totalRow?.total ?? 0, page, pageSize });
   } catch (error) {
@@ -1594,21 +2392,35 @@ app.post('/api/wordbook', async (req, res) => {
           : [];
 
     const defaultSource = typeof payload?.source === 'string' ? payload.source : 'manual';
-    const normalized: { word: string; phonetic: string; translation: string; source: string }[] = [];
+    const normalized: {
+      word: string;
+      phonetic: string;
+      phoneticUK: string;
+      phoneticUS: string;
+      translation: string;
+      source: string;
+    }[] = [];
     const seen = new Set<string>();
 
     for (const raw of rawItems) {
       const item = typeof raw === 'string' ? { word: raw } : raw;
       const word = String(item?.word ?? '').trim();
       if (!word || word.length > 100) continue;
-      const key = word.toLowerCase();
+      // 生词本保留大小写：China（中国）与 china（瓷器）可分别收录
+      const key = word;
+      // 单复数被拼成的假词组（apple apples）不允许收录
+      if (isNoisePhrase(key)) continue;
       if (seen.has(key)) continue;
       seen.add(key);
       const rawPhonetic = String(item?.phonetic ?? '').trim();
+      const rawPhoneticUK = String(item?.phoneticUK ?? item?.phonetic_uk ?? '').trim();
+      const rawPhoneticUS = String(item?.phoneticUS ?? item?.phonetic_us ?? '').trim();
       const rawTranslation = String(item?.translation ?? '').trim();
       normalized.push({
         word: key,
         phonetic: normalizePhonetic(rawPhonetic) || rawPhonetic,
+        phoneticUK: normalizePhonetic(rawPhoneticUK) || '',
+        phoneticUS: normalizePhonetic(rawPhoneticUS) || '',
         translation: simplifyTranslation(rawTranslation) || rawTranslation,
         source: String(item?.source ?? defaultSource).slice(0, 20),
       });
@@ -1630,11 +2442,13 @@ app.post('/api/wordbook', async (req, res) => {
     const toAdd = normalized.filter((n) => !existing.has(n.word));
 
     const resolved = await mapLimit(toAdd, 5, async (item) => {
-      if (item.phonetic && item.translation) return item;
+      if (item.phonetic && item.translation && item.phoneticUK && item.phoneticUS) return item;
       const info = await resolveWordInfo(item.word);
       return {
         ...item,
         phonetic: item.phonetic || info.phonetic,
+        phoneticUK: item.phoneticUK || info.phoneticUK,
+        phoneticUS: item.phoneticUS || info.phoneticUS,
         translation: item.translation || info.translation,
       };
     });
@@ -1642,10 +2456,18 @@ app.post('/api/wordbook', async (req, res) => {
     const statements: { sql: string; params: any[] }[] = [];
     for (const item of resolved) {
       statements.push({
-        sql: `INSERT INTO wordbook (owner, word, phonetic, translation, source, due_at)
-              VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
+        sql: `INSERT INTO wordbook (owner, word, phonetic, phonetic_uk, phonetic_us, translation, source, due_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
               ON CONFLICT(owner, word) DO NOTHING`,
-        params: [cid, item.word, item.phonetic, item.translation, item.source],
+        params: [
+          cid,
+          item.word,
+          item.phonetic,
+          item.phoneticUK,
+          item.phoneticUS,
+          item.translation,
+          item.source,
+        ],
       });
       statements.push({
         sql: `INSERT INTO study_record (owner, word, action) VALUES (?, ?, 'add')`,
@@ -1686,9 +2508,44 @@ app.patch('/api/wordbook/:id', (req, res) => {
     const sets: string[] = [];
     const params: any[] = [];
 
+    if (typeof req.body?.word === 'string') {
+      // 生词本保留大小写原形；单词为空、过长或单复数拼接的假词组不允许保存
+      const nextWord = req.body.word.trim();
+      if (!nextWord || nextWord.length > 100) {
+        return res.status(400).json({ error: '单词不能为空且不超过 100 个字符' });
+      }
+      if (isNoisePhrase(nextWord)) {
+        return res.status(400).json({ error: '该内容不是有效单词或词组' });
+      }
+      if (nextWord !== String(row.word)) {
+        const conflict = dbQueryAll(
+          'SELECT id FROM wordbook WHERE owner = ? AND word = ? AND id != ?',
+          [cid, nextWord, id]
+        )[0];
+        if (conflict) {
+          return res.status(409).json({ error: '生词本中已存在该单词' });
+        }
+        sets.push('word = ?');
+        params.push(nextWord);
+      }
+    }
+
     if (typeof req.body?.phonetic === 'string') {
+      const rawPhonetic = req.body.phonetic.trim();
+      const nextWord =
+        typeof req.body?.word === 'string' ? req.body.word.trim() : String(row.word ?? '');
+      const final = applyTextbookOverride(
+        nextWord,
+        normalizePhonetic(rawPhonetic) || rawPhonetic,
+        '',
+        ''
+      );
+      // 手动改过音标后，旧的英/美音标不再对应当前文本，清空以免切换显示错位
+      if (final.phonetic !== String(row.phonetic ?? '')) {
+        sets.push("phonetic_uk = ''", "phonetic_us = ''");
+      }
       sets.push('phonetic = ?');
-      params.push(req.body.phonetic.trim());
+      params.push(final.phonetic);
     }
     if (typeof req.body?.translation === 'string') {
       sets.push('translation = ?');
@@ -1701,13 +2558,7 @@ app.patch('/api/wordbook/:id', (req, res) => {
       sets.push('last_review_at = NULL');
       sets.push("status = 'learning'");
     }
-    if (
-      !resetProgress &&
-      (req.body?.status === 'learning' || req.body?.status === 'mastered')
-    ) {
-      sets.push('status = ?');
-      params.push(req.body.status);
-    }
+    // 学习状态不允许手动修改：仅由复习评分与测验结果自动维护
     if (sets.length === 0) {
       return res.status(400).json({ error: '没有可更新的字段' });
     }
@@ -1943,7 +2794,13 @@ app.post('/api/quiz/result', (req, res) => {
     if (results.length === 0) return res.status(400).json({ error: '缺少测验结果' });
 
     const cid = clientIdOf(res);
+    const mode = req.body?.mode === 'spelling' ? 'spelling' : 'choice';
+    const requestedCount = Number.parseInt(String(req.body?.questionCount ?? ''), 10);
+    const questionCount =
+      Number.isFinite(requestedCount) && requestedCount > 0 ? requestedCount : results.length;
     const statements: { sql: string; params: any[] }[] = [];
+    const quizItems: any[][] = [];
+
     for (const item of results) {
       const id = Number.parseInt(String(item?.id), 10);
       if (!Number.isFinite(id)) continue;
@@ -1951,6 +2808,20 @@ app.post('/api/quiz/result', (req, res) => {
       if (!row) continue;
 
       const correct = Boolean(item?.correct);
+      const type =
+        item?.type === 'spelling' ? 'spelling' : item?.type === 'zh2en' ? 'zh2en' : 'en2zh';
+      // 正确答案由服务端按题型推导，不信任客户端传入的答案
+      const answer = type === 'en2zh' ? String(row.translation || '') : String(row.word || '');
+      quizItems.push([
+        String(row.word || ''),
+        String(row.phonetic || ''),
+        String(row.translation || ''),
+        type,
+        answer,
+        String(item?.userAnswer ?? ''),
+        correct ? 1 : 0,
+      ]);
+
       statements.push({
         sql: 'INSERT INTO study_record (owner, word, action) VALUES (?, ?, ?)',
         params: [cid, row.word, correct ? 'quiz_correct' : 'quiz_wrong'],
@@ -1979,7 +2850,36 @@ app.post('/api/quiz/result', (req, res) => {
       }
     }
 
-    dbRunBatch(statements);
+    if (quizItems.length === 0) return res.json({ success: true });
+
+    // 成绩汇总与逐题明细放在同一事务里，避免只写入一半
+    const correctCount = quizItems.filter((item) => item[6] === 1).length;
+    db.run('BEGIN');
+    try {
+      db.run(
+        `INSERT INTO quiz_record (owner, mode, question_count, answered_count, correct_count)
+         VALUES (?, ?, ?, ?, ?)`,
+        [cid, mode, Math.max(questionCount, quizItems.length), quizItems.length, correctCount]
+      );
+      const quizId = Number(db.exec('SELECT last_insert_rowid()')[0]?.values[0][0] ?? 0);
+      for (const item of quizItems) {
+        db.run(
+          `INSERT INTO quiz_record_item
+             (record_id, word, phonetic, translation, type, answer, user_answer, correct)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [quizId, ...item]
+        );
+      }
+      for (const statement of statements) {
+        db.run(statement.sql, statement.params);
+      }
+      db.run('COMMIT');
+    } catch (error) {
+      db.run('ROLLBACK');
+      throw error;
+    }
+    saveDatabase();
+
     res.json({ success: true });
   } catch (error) {
     console.error('Error saving quiz result:', error);
@@ -1987,11 +2887,92 @@ app.post('/api/quiz/result', (req, res) => {
   }
 });
 
-// ── 学习统计 ──
+// ── 测验历史 ──
 
-app.get('/api/stats', (_req, res) => {
+app.get('/api/quiz/history', (req, res) => {
   try {
     const cid = clientIdOf(res);
+    const page = parsePositiveInt(req.query.page, 1, 10000);
+    const pageSize = parsePositiveInt(req.query.pageSize, 20, 100);
+
+    const total =
+      dbQueryAll('SELECT COUNT(*) AS c FROM quiz_record WHERE owner = ?', [cid])[0]?.c ?? 0;
+    const rows = dbQueryAll(
+      `SELECT id, mode, question_count, answered_count, correct_count, created_at
+       FROM quiz_record
+       WHERE owner = ?
+       ORDER BY id DESC
+       LIMIT ? OFFSET ?`,
+      [cid, pageSize, (page - 1) * pageSize]
+    );
+
+    res.json({
+      items: rows.map((row: any) => ({
+        id: Number(row.id),
+        mode: row.mode === 'spelling' ? 'spelling' : 'choice',
+        questionCount: Number(row.question_count) || 0,
+        answeredCount: Number(row.answered_count) || 0,
+        correctCount: Number(row.correct_count) || 0,
+        createdAt: row.created_at,
+      })),
+      total,
+      page,
+      pageSize,
+    });
+  } catch (error) {
+    console.error('Error fetching quiz history:', error);
+    res.status(500).json({ error: '获取测验历史失败' });
+  }
+});
+
+app.get('/api/quiz/history/:id', (req, res) => {
+  try {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
+
+    const cid = clientIdOf(res);
+    const record = dbQueryAll('SELECT * FROM quiz_record WHERE id = ? AND owner = ?', [id, cid])[0];
+    if (!record) return res.status(404).json({ error: '测验记录不存在' });
+
+    const items = dbQueryAll(
+      `SELECT word, phonetic, translation, type, answer, user_answer, correct
+       FROM quiz_record_item
+       WHERE record_id = ?
+       ORDER BY id`,
+      [id]
+    );
+
+    res.json({
+      id: Number(record.id),
+      mode: record.mode === 'spelling' ? 'spelling' : 'choice',
+      questionCount: Number(record.question_count) || 0,
+      answeredCount: Number(record.answered_count) || 0,
+      correctCount: Number(record.correct_count) || 0,
+      createdAt: record.created_at,
+      items: items.map((row: any) => ({
+        word: row.word,
+        phonetic: row.phonetic || '',
+        translation: row.translation || '',
+        type: row.type || '',
+        answer: row.answer || '',
+        userAnswer: row.user_answer || '',
+        correct: Number(row.correct) === 1,
+      })),
+    });
+  } catch (error) {
+    console.error('Error fetching quiz history detail:', error);
+    res.status(500).json({ error: '获取测验详情失败' });
+  }
+});
+
+// ── 学习统计 ──
+
+app.get('/api/stats', (req, res) => {
+  try {
+    const cid = clientIdOf(res);
+    // 易错词数量只接受 10/20/50 三档，其余值回退到 10
+    const rawWrongLimit = Number(req.query.limit);
+    const wrongLimit = [10, 20, 50].includes(rawWrongLimit) ? rawWrongLimit : 10;
     const wordbookRow = dbQueryAll(
       `SELECT COUNT(*) AS total,
               SUM(CASE WHEN status = 'mastered' THEN 1 ELSE 0 END) AS mastered
@@ -2069,8 +3050,8 @@ app.get('/api/stats', (_req, res) => {
        FROM wordbook
        WHERE owner = ? AND wrong_count > 0
        ORDER BY wrong_count DESC, updated_at DESC
-       LIMIT 10`,
-      [cid]
+       LIMIT ?`,
+      [cid, wrongLimit]
     );
 
     const recentRecords = dbQueryAll(
@@ -2181,7 +3162,12 @@ app.get('/api/time', (_req, res) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    // Electron 主进程在启动内置服务前注入；Web/PM2 部署下为空
+    version: process.env.APP_VERSION || '',
+  });
 });
 
 // 生产环境: 托管前端构建产物
@@ -2195,4 +3181,12 @@ if (process.env.NODE_ENV === 'production') {
 
 app.listen(PORT, HOST, () => {
   console.log(`Server running on http://${HOST}:${PORT} (${process.env.NODE_ENV || 'development'})`);
+  if (process.env.ACCENT_BACKFILL !== 'off') {
+    // 延迟启动，避开服务启动与首个请求的高峰
+    setTimeout(() => {
+      void backfillMissingAccents().catch((error) => {
+        console.error('[AccentBackfill] 失败:', error);
+      });
+    }, 5000);
+  }
 });

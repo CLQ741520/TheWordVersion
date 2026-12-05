@@ -15,6 +15,8 @@ const MIN_INSTALLER_BYTES = 100 * 1024 * 1024;
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const version = pkg.version;
+const isPublic =
+  process.argv.includes('--public') || process.env.ASYWL_PUBLIC_BUILD === '1';
 
 const failures = [];
 const pass = (msg) => console.log(`  ✓ ${msg}`);
@@ -32,7 +34,14 @@ if (!fs.existsSync(ASAR)) {
 } else {
   pass('app.asar 存在');
   files = asar.listPackage(ASAR).map((entry) => entry.replace(/\\/g, '/'));
-  for (const required of ['/electron/main.mjs', '/electron-dist/server.mjs', '/dist/index.html']) {
+  for (const required of [
+    '/electron/main.mjs',
+    '/electron/preload.cjs',
+    '/electron/updater.mjs',
+    '/electron/update-core.mjs',
+    '/electron-dist/server.mjs',
+    '/dist/index.html',
+  ]) {
     if (files.includes(required)) pass(`包含 ${required}`);
     else fail(`缺少 ${required}`);
   }
@@ -54,14 +63,26 @@ if (!fs.existsSync(ASAR)) {
 }
 
 console.log('\n[2/4] 检查解包资源');
+const envFile = path.join(UNPACKED, 'resources', 'env', '.env');
 const checks = [
   ['SQLite wasm', path.join(UNPACKED, 'resources', 'app.asar.unpacked', 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm')],
-  ['运行环境配置 resources/env/.env', path.join(UNPACKED, 'resources', 'env', '.env')],
   ['主程序 AsyWL.exe', path.join(UNPACKED, 'AsyWL.exe')],
 ];
 for (const [label, file] of checks) {
   if (fs.existsSync(file)) pass(`${label} 存在`);
   else fail(`${label} 缺失：${path.relative(ROOT, file)}`);
+}
+
+if (isPublic) {
+  if (fs.existsSync(envFile)) {
+    fail(`公开构建携带了 resources/env/.env（可能泄露密钥）：${path.relative(ROOT, envFile)}`);
+  } else {
+    pass('公开构建未携带 .env（OCR / 数据库密钥不会泄露）');
+  }
+} else if (fs.existsSync(envFile)) {
+  pass('运行环境配置 resources/env/.env 存在（本地构建）');
+} else {
+  fail(`运行环境配置 resources/env/.env 缺失：${path.relative(ROOT, envFile)}`);
 }
 
 console.log('\n[3/4] 检查安装包');

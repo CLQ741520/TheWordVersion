@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import WordOcrPage from "./pages/WordOcrPage";
 import HistoryPage from "./pages/HistoryPage";
 import WordbookPage from "./pages/WordbookPage";
-import ReviewPage from "./pages/ReviewPage";
+import LearnPage from "./pages/LearnPage";
 import QuizPage from "./pages/QuizPage";
 import StatsPage from "./pages/StatsPage";
 import ReadPage from "./pages/ReadPage";
@@ -26,7 +26,7 @@ export const routes: RouteConfig[] = [
     public: true,
   },
   {
-    name: "识别历史",
+    name: "历史记录",
     path: "/history",
     element: <HistoryPage />,
     public: true,
@@ -38,19 +38,19 @@ export const routes: RouteConfig[] = [
     public: true,
   },
   {
-    name: "复习",
-    path: "/review",
-    element: <ReviewPage />,
+    name: "单词学习",
+    path: "/learn",
+    element: <LearnPage />,
     public: true,
   },
   {
-    name: "跟读",
+    name: "单词跟读",
     path: "/read",
     element: <ReadPage />,
     public: true,
   },
   {
-    name: "测验",
+    name: "单词测验",
     path: "/quiz",
     element: <QuizPage />,
     public: true,

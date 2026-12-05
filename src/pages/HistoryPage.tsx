@@ -6,7 +6,9 @@ import {
   ChevronRight,
   Download,
   FileText,
+  ListChecks,
   Loader2,
+  Pencil,
   Plus,
   Search,
   Trash2,
@@ -16,12 +18,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { QuizHistoryPanel } from "@/components/history/QuizHistoryPanel";
 import { useLocalStorage } from "@/hooks/useLocalStorage";
 import {
   deleteRecognitionRecord,
   fetchRecognitionDetail,
   fetchRecognitionRecords,
   fetchRecognitionWords,
+  renameRecognitionRecord,
   type RecognitionRange,
 } from "@/services/recognitionService";
 import { addWordsToWordbook } from "@/services/wordbookService";
@@ -56,7 +60,10 @@ function formatTime(value: string): string {
   return value ? value.slice(0, 16) : "";
 }
 
+type HistoryTab = "recognition" | "quiz";
+
 export default function HistoryPage() {
+  const [tab, setTab] = useState<HistoryTab>("recognition");
   const [items, setItems] = useState<RecognitionListItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -81,6 +88,11 @@ export default function HistoryPage() {
   const [deleteTargets, setDeleteTargets] = useState<number[] | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [exporting, setExporting] = useState(false);
+
+  const [renameTarget, setRenameTarget] = useState<RecognitionListItem | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const renameInputRef = useRef<HTMLInputElement>(null);
 
   const [accent] = useLocalStorage<Accent>("asywl:accent", "US");
   const speakable = useMemo(() => canSpeak(), []);
@@ -145,18 +157,30 @@ export default function HistoryPage() {
   }, [someSelected, allSelected]);
 
   useEffect(() => {
-    if (!drawerOpen) return;
+    if (!drawerOpen && !deleteTargets && !renameTarget) return;
     const handler = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (deleteTargets) {
-        setDeleteTargets(null);
+        if (!deleting) setDeleteTargets(null);
+      } else if (renameTarget) {
+        if (!renaming) setRenameTarget(null);
       } else {
         setDrawerOpen(false);
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [drawerOpen, deleteTargets]);
+  }, [drawerOpen, deleteTargets, deleting, renameTarget, renaming]);
+
+  // 打开重命名弹窗后聚焦并全选名称，方便直接覆盖输入
+  useEffect(() => {
+    if (!renameTarget) return;
+    const input = renameInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [renameTarget]);
 
   const toggleSelect = (id: number) => {
     setSelected((prev) => {
@@ -185,7 +209,8 @@ export default function HistoryPage() {
       const infos = await fetchWordInfo(result.words.map((word) => word.word));
       const map = new Map<string, WordMeaning>();
       for (const info of infos) {
-        map.set(info.word.toLowerCase(), {
+        // 保留大小写：China 与 china 是不同词条
+        map.set(info.word, {
           phonetic: info.phonetic,
           translation: info.translation,
         });
@@ -240,6 +265,47 @@ export default function HistoryPage() {
       toast.error(error instanceof Error ? error.message : "收录失败");
     } finally {
       setAdding(false);
+    }
+  };
+
+  const openRename = (item: RecognitionListItem) => {
+    setRenameTarget(item);
+    setRenameValue(item.image_name || "");
+  };
+
+  const handleRename = async () => {
+    if (!renameTarget || renaming) return;
+    const name = renameValue.trim();
+    if (!name) {
+      toast.error("名称不能为空");
+      return;
+    }
+    if (name.length > 100) {
+      toast.error("名称不能超过 100 个字符");
+      return;
+    }
+    if (name === (renameTarget.image_name || "")) {
+      setRenameTarget(null);
+      return;
+    }
+    setRenaming(true);
+    try {
+      await renameRecognitionRecord(renameTarget.id, name);
+      const targetId = renameTarget.id;
+      // 列表与详情抽屉里的同一记录立即同步；最近识别、导出等页面读取服务器数据，重新加载即为新名称
+      setItems((prev) =>
+        prev.map((item) => (item.id === targetId ? { ...item, image_name: name } : item))
+      );
+      setDetailItem((prev) =>
+        prev && prev.id === targetId ? { ...prev, image_name: name } : prev
+      );
+      setDetail((prev) => (prev && prev.id === targetId ? { ...prev, imageName: name } : prev));
+      setRenameTarget(null);
+      toast.success("已重命名");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "重命名识别记录失败");
+    } finally {
+      setRenaming(false);
     }
   };
 
@@ -303,30 +369,66 @@ export default function HistoryPage() {
             <span className="eyebrow-dot" />
             全部记录
           </div>
-          <h1>识别历史</h1>
-          <p>勾选记录可批量删除或导出；点开单条记录可挑选其中的单词入库。</p>
+          <h1>历史记录</h1>
+          <p>
+            {tab === "recognition"
+              ? "勾选记录可批量删除或导出；点开单条记录可挑选其中的单词入库。"
+              : "每次提交测验后自动记录成绩，点开可回看逐题作答。"}
+          </p>
         </div>
         <div className="page-actions">
-          <button
-            type="button"
-            className="btn ghost"
-            disabled={selected.size === 0 || exporting}
-            onClick={() => void exportSelected()}
-          >
-            {exporting ? (
-              <Loader2 className="icon animate-spin" strokeWidth={1.8} />
-            ) : (
-              <Download className="icon" strokeWidth={1.8} />
-            )}
-            导出选中{selected.size > 0 ? `（${selected.size}）` : ""}
-          </button>
-          <Link className="btn primary" to="/">
-            <Upload className="icon" strokeWidth={1.8} />
-            新建识别
-          </Link>
+          {tab === "recognition" ? (
+            <>
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={selected.size === 0 || exporting}
+                onClick={() => void exportSelected()}
+              >
+                {exporting ? (
+                  <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                ) : (
+                  <Download className="icon" strokeWidth={1.8} />
+                )}
+                导出选中{selected.size > 0 ? `（${selected.size}）` : ""}
+              </button>
+              <Link className="btn primary" to="/">
+                <Upload className="icon" strokeWidth={1.8} />
+                新建识别
+              </Link>
+            </>
+          ) : (
+            <Link className="btn primary" to="/quiz">
+              <ListChecks className="icon" strokeWidth={1.8} />
+              去测验
+            </Link>
+          )}
         </div>
       </div>
 
+      <div className="history-tabs segmented" role="tablist" aria-label="历史记录类型">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "recognition"}
+          className={tab === "recognition" ? "active" : ""}
+          onClick={() => setTab("recognition")}
+        >
+          识别历史
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "quiz"}
+          className={tab === "quiz" ? "active" : ""}
+          onClick={() => setTab("quiz")}
+        >
+          测验历史
+        </button>
+      </div>
+
+      {tab === "recognition" ? (
+        <>
       <div className="panel table-panel">
         <div className="toolbar">
           <div className="toolbar-left">
@@ -446,6 +548,17 @@ export default function HistoryPage() {
                   </div>
                   <button
                     type="button"
+                    className="icon-btn history-rename"
+                    title="重命名"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      openRename(item);
+                    }}
+                  >
+                    <Pencil className="icon" strokeWidth={1.8} />
+                  </button>
+                  <button
+                    type="button"
                     className="icon-btn history-open"
                     title="查看详情"
                     onClick={(event) => {
@@ -496,7 +609,19 @@ export default function HistoryPage() {
           <div className="drawer-head">
             <div>
               <div className="eyebrow">识别详情</div>
-              <h3>{detail?.imageName || detailItem?.image_name || "识别详情"}</h3>
+              <div className="drawer-title-row">
+                <h3>{detail?.imageName || detailItem?.image_name || "识别详情"}</h3>
+                {detailItem && (
+                  <button
+                    type="button"
+                    className="icon-btn sm"
+                    title="重命名"
+                    onClick={() => openRename(detailItem)}
+                  >
+                    <Pencil className="icon" strokeWidth={1.8} />
+                  </button>
+                )}
+              </div>
               <p>
                 {detail
                   ? `${formatTime(detail.createdAt)} · 识别出 ${detail.words.length} 个单词`
@@ -542,7 +667,7 @@ export default function HistoryPage() {
               <div className="history-empty">这条记录没有识别到单词</div>
             ) : (
               detail.words.map((item) => {
-                const info = detailInfos.get(item.word.toLowerCase());
+                const info = detailInfos.get(item.word);
                 return (
                   <div
                     key={item.word}
@@ -607,6 +732,64 @@ export default function HistoryPage() {
         </aside>
       </div>
 
+      {renameTarget && (
+        <div className="modal-layer open" role="dialog" aria-modal="true" aria-label="重命名识别记录">
+          <div className="modal-backdrop" onClick={() => !renaming && setRenameTarget(null)} />
+          <div className="modal">
+            <div className="modal-head">
+              <h3>重命名识别记录</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                title="关闭"
+                disabled={renaming}
+                onClick={() => setRenameTarget(null)}
+              >
+                <X className="icon" strokeWidth={1.8} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label htmlFor="recognition-rename-input">名称</label>
+                <input
+                  id="recognition-rename-input"
+                  ref={renameInputRef}
+                  value={renameValue}
+                  maxLength={100}
+                  placeholder="输入新的识别记录名称"
+                  onChange={(event) => setRenameValue(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void handleRename();
+                  }}
+                />
+              </div>
+              <p className="muted-text">
+                重命名后，识别历史、最近识别与导出文件中的名称都会同步更新。
+              </p>
+            </div>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={renaming}
+                onClick={() => setRenameTarget(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={renaming}
+                onClick={() => void handleRename()}
+              >
+                {renaming && <Loader2 className="icon animate-spin" strokeWidth={1.8} />}
+                保存
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {deleteTargets && (
         <div className="modal-layer open" role="dialog" aria-modal="true">
           <div className="modal-backdrop" onClick={() => !deleting && setDeleteTargets(null)} />
@@ -647,6 +830,10 @@ export default function HistoryPage() {
             </div>
           </div>
         </div>
+      )}
+        </>
+      ) : (
+        <QuizHistoryPanel />
       )}
     </section>
   );
