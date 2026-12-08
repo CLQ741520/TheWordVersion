@@ -1,17 +1,25 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Download,
   Loader2,
+  Trash2,
   X,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { fetchQuizHistory, fetchQuizHistoryDetail } from "@/services/studyService";
-import type { QuizHistoryDetail, QuizHistoryItem } from "@/types/study";
+import {
+  deleteQuizHistory,
+  fetchQuizHistory,
+  fetchQuizHistoryDetail,
+} from "@/services/studyService";
+import type { QuizHistoryDetail, QuizHistoryItem, QuizMode } from "@/types/study";
+import { exportQuizHistoryToXlsx } from "@/utils/exportXlsx";
+import { isNativeApp } from "@/utils/saveFile";
 
 const PAGE_SIZE = 15;
 
@@ -20,6 +28,14 @@ const TYPE_LABELS: Record<string, string> = {
   zh2en: "中译英",
   spelling: "拼写",
 };
+
+type ModeFilter = "all" | QuizMode;
+
+const MODE_OPTIONS: { value: ModeFilter; label: string }[] = [
+  { value: "all", label: "全部" },
+  { value: "choice", label: "选择题" },
+  { value: "spelling", label: "挖空题" },
+];
 
 function formatTime(value: string): string {
   return value ? value.slice(0, 16) : "";
@@ -39,8 +55,17 @@ export function QuizHistoryPanel() {
   const [items, setItems] = useState<QuizHistoryItem[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
+  const [mode, setMode] = useState<ModeFilter>("all");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const selectAllRef = useRef<HTMLInputElement>(null);
+
+  const [deleteTargets, setDeleteTargets] = useState<number[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [detail, setDetail] = useState<QuizHistoryDetail | null>(null);
@@ -49,7 +74,7 @@ export function QuizHistoryPanel() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    fetchQuizHistory(page, PAGE_SIZE)
+    fetchQuizHistory(page, PAGE_SIZE, mode === "all" ? undefined : mode)
       .then((res) => {
         if (cancelled) return;
         setItems(res.items);
@@ -70,7 +95,12 @@ export function QuizHistoryPanel() {
     return () => {
       cancelled = true;
     };
-  }, [page]);
+  }, [page, mode, refreshKey]);
+
+  // 切换筛选或页码时清空当前页选择，避免误删不可见的记录
+  useEffect(() => {
+    setSelected(new Set());
+  }, [mode, page]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
@@ -78,14 +108,48 @@ export function QuizHistoryPanel() {
     if (!loading && page > totalPages) setPage(totalPages);
   }, [loading, page, totalPages]);
 
+  const allSelected = items.length > 0 && items.every((item) => selected.has(item.id));
+  const someSelected = items.some((item) => selected.has(item.id));
+
   useEffect(() => {
-    if (!drawerOpen) return;
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected && !allSelected;
+    }
+  }, [someSelected, allSelected]);
+
+  useEffect(() => {
+    if (!drawerOpen && !deleteTargets) return;
     const handler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setDrawerOpen(false);
+      if (event.key !== "Escape") return;
+      if (deleteTargets) {
+        if (!deleting) setDeleteTargets(null);
+      } else {
+        setDrawerOpen(false);
+      }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [drawerOpen]);
+  }, [drawerOpen, deleteTargets, deleting]);
+
+  const changeMode = (next: ModeFilter) => {
+    if (next === mode) return;
+    setMode(next);
+    setPage(1);
+    setSelected(new Set());
+  };
+
+  const toggleSelect = (id: number) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    setSelected(allSelected ? new Set() : new Set(items.map((item) => item.id)));
+  };
 
   const openDetail = useCallback(async (item: QuizHistoryItem) => {
     setDrawerOpen(true);
@@ -102,17 +166,112 @@ export function QuizHistoryPanel() {
     }
   }, []);
 
+  const handleDeleteSelected = async () => {
+    if (!deleteTargets || deleting) return;
+    setDeleting(true);
+    try {
+      const result = await deleteQuizHistory(deleteTargets);
+      toast.success(`已删除 ${result.deleted} 条测验记录`);
+      setDeleteTargets(null);
+      setSelected(new Set());
+      setRefreshKey((key) => key + 1);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "删除测验记录失败");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const exportSelected = async () => {
+    if (selected.size === 0 || exporting) return;
+    setExporting(true);
+    try {
+      const details = await Promise.all(
+        [...selected].map((id) => fetchQuizHistoryDetail(id))
+      );
+      const questionTotal = details.reduce((sum, item) => sum + item.items.length, 0);
+      if (questionTotal === 0) {
+        toast.error("选中的记录里没有可导出的作答");
+        return;
+      }
+      await exportQuizHistoryToXlsx(details);
+      toast.success(
+        isNativeApp()
+          ? `已生成 ${questionTotal} 道题，请在系统面板中选择保存位置`
+          : `已导出 ${details.length} 次测验、${questionTotal} 道题`
+      );
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导出测验历史失败");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const emptyText =
+    mode === "all"
+      ? "还没有测验记录，完成一次测验后会自动记录在这里。"
+      : `还没有${modeLabel(mode)}的测验记录。`;
+
   return (
     <>
       <div className="panel table-panel">
-        <div className="toolbar">
+        <div className="toolbar quiz-toolbar">
           <div className="toolbar-left">
-            <span className="muted-text">每次提交测验后自动记录，点开可回看逐题作答。</span>
+            <div className="chips quiz-filter" role="group" aria-label="按题型筛选">
+              {MODE_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  className={`chip${mode === option.value ? " active" : ""}`}
+                  aria-pressed={mode === option.value}
+                  onClick={() => changeMode(option.value)}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <span className="muted-text quiz-toolbar-hint">
+              点开记录可回看逐题作答。
+            </span>
           </div>
           <div className="toolbar-right">
+            <label className="check-line">
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                checked={allSelected}
+                disabled={items.length === 0 || loading}
+                onChange={toggleSelectAll}
+              />
+              <span>全选</span>
+            </label>
             <span className="muted-text">
-              共 <strong>{total}</strong> 次测验
+              已选 <strong>{selected.size}</strong> / 共 <strong>{total}</strong> 次
             </span>
+            <div className="quiz-toolbar-actions">
+              <button
+                type="button"
+                className="btn ghost sm"
+                disabled={selected.size === 0 || exporting}
+                onClick={() => void exportSelected()}
+              >
+                {exporting ? (
+                  <Loader2 className="icon animate-spin" strokeWidth={1.8} />
+                ) : (
+                  <Download className="icon" strokeWidth={1.8} />
+                )}
+                导出{selected.size > 0 ? `（${selected.size}）` : ""}
+              </button>
+              <button
+                type="button"
+                className="btn danger sm"
+                disabled={selected.size === 0 || deleting}
+                onClick={() => setDeleteTargets([...selected])}
+              >
+                <Trash2 className="icon" strokeWidth={1.8} />
+                删除选中
+              </button>
+            </div>
           </div>
         </div>
 
@@ -130,48 +289,67 @@ export function QuizHistoryPanel() {
             <div className="history-empty">{loadError}</div>
           ) : items.length === 0 ? (
             <div className="history-empty">
-              还没有测验记录，完成一次测验后会自动记录在这里。
-              <div style={{ marginTop: 12 }}>
-                <Link className="btn primary sm" to="/quiz">
-                  去测验
-                </Link>
-              </div>
+              {emptyText}
+              {mode === "all" && (
+                <div style={{ marginTop: 12 }}>
+                  <Link className="btn primary sm" to="/quiz">
+                    去测验
+                  </Link>
+                </div>
+              )}
             </div>
           ) : (
-            items.map((item) => (
-              <div
-                key={item.id}
-                className="quiz-history-item"
-                onClick={() => void openDetail(item)}
-              >
-                <div className={`quiz-history-badge ${item.mode}`}>
-                  {modeLabel(item.mode)}
-                </div>
-                <div className="quiz-history-main">
-                  <div className="quiz-history-title">
-                    {modeLabel(item.mode)}测验
+            items.map((item) => {
+              const isSelected = selected.has(item.id);
+              return (
+                <div
+                  key={item.id}
+                  className={`quiz-history-item${isSelected ? " selected" : ""}`}
+                  onClick={() => void openDetail(item)}
+                >
+                  <label className="history-check quiz-check" title="选择这次测验">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onClick={(event) => event.stopPropagation()}
+                      onChange={() => toggleSelect(item.id)}
+                    />
+                  </label>
+                  <div className={`quiz-history-badge ${item.mode}`}>
+                    {modeLabel(item.mode)}
                   </div>
-                  <div className="quiz-history-sub">
-                    <span>{formatTime(item.createdAt)}</span>
-                    <span className="sep" />
-                    <span>
-                      已答 {item.answeredCount} / {item.questionCount} 题
-                    </span>
+                  <div className="quiz-history-main">
+                    <div className="quiz-history-title">
+                      {modeLabel(item.mode)}测验
+                    </div>
+                    <div className="quiz-history-sub">
+                      <span>{formatTime(item.createdAt)}</span>
+                      <span className="sep" />
+                      <span>
+                        已答 {item.answeredCount} / {item.questionCount} 题
+                      </span>
+                    </div>
                   </div>
+                  <div className="quiz-history-answered">
+                    <strong>
+                      {item.answeredCount}/{item.questionCount}
+                    </strong>
+                    <span>已答</span>
+                  </div>
+                  <div className="quiz-history-stat">
+                    <strong>{item.correctCount}</strong>
+                    <span>答对</span>
+                  </div>
+                  <div className="quiz-history-rate">
+                    <strong>{accuracyOf(item)}%</strong>
+                    <span>正确率</span>
+                  </div>
+                  <span className="history-arrow">
+                    <ChevronRight className="icon" strokeWidth={1.8} />
+                  </span>
                 </div>
-                <div className="quiz-history-stat">
-                  <strong>{item.correctCount}</strong>
-                  <span>答对</span>
-                </div>
-                <div className="quiz-history-rate">
-                  <strong>{accuracyOf(item)}%</strong>
-                  <span>正确率</span>
-                </div>
-                <span className="history-arrow">
-                  <ChevronRight className="icon" strokeWidth={1.8} />
-                </span>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -276,6 +454,51 @@ export function QuizHistoryPanel() {
           </div>
         </aside>
       </div>
+
+      {deleteTargets && (
+        <div className="modal-layer open" role="dialog" aria-modal="true">
+          <div
+            className="modal-backdrop"
+            onClick={() => !deleting && setDeleteTargets(null)}
+          />
+          <div className="modal">
+            <div className="modal-head">
+              <h3>删除测验记录</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                title="关闭"
+                disabled={deleting}
+                onClick={() => setDeleteTargets(null)}
+              >
+                <X className="icon" strokeWidth={1.8} />
+              </button>
+            </div>
+            <div className="modal-body">
+              确定要删除选中的 {deleteTargets.length} 条测验记录吗？删除后无法恢复；单词本身与学习进度不受影响。
+            </div>
+            <div className="modal-foot">
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={deleting}
+                onClick={() => setDeleteTargets(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn danger"
+                disabled={deleting}
+                onClick={() => void handleDeleteSelected()}
+              >
+                {deleting && <Loader2 className="icon animate-spin" strokeWidth={1.8} />}
+                确定删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

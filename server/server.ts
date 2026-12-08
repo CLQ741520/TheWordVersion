@@ -29,6 +29,7 @@ const CLIENT_ID_EXEMPT = new Set([
   '/api/words',
   '/api/ocr',
   '/api/extract-text',
+  '/api/_debug/styles',
 ]);
 
 app.use((req, res, next) => {
@@ -54,6 +55,30 @@ app.use((req, res, next) => {
 app.use('/api/ocr', express.json({ limit: '6mb' }));
 app.use('/api/extract-text', express.json({ limit: '45mb' }));
 app.use(express.json({ limit: '1mb' }));
+
+// ── 移动端样式自检上报（仅调试用） ──
+// 页面带 ?debug-styles=1 访问时，会把关键元素的实测样式 POST 到这里，
+// 追加写入数据库同目录的 debug-styles.ndjson（最多保留 200 条），供排查移动端设计。
+app.post('/api/_debug/styles', (req, res) => {
+  try {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || !Array.isArray(body.nodes)) {
+      return res.status(400).json({ ok: false, error: 'invalid payload' });
+    }
+    const dir = path.dirname(DB_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'debug-styles.ndjson');
+    const line = JSON.stringify({ receivedAt: new Date().toISOString(), ...body });
+    fs.appendFileSync(file, `${line}\n`);
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+    if (lines.length > 200) {
+      fs.writeFileSync(file, `${lines.slice(-200).join('\n')}\n`);
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: String(error) });
+  }
+});
 
 /** 取当前请求的设备标识（中间件已校验） */
 function clientIdOf(res: express.Response): string {
@@ -2894,16 +2919,21 @@ app.get('/api/quiz/history', (req, res) => {
     const cid = clientIdOf(res);
     const page = parsePositiveInt(req.query.page, 1, 10000);
     const pageSize = parsePositiveInt(req.query.pageSize, 20, 100);
+    // 可选按题型筛选：choice 选择题 / spelling 挖空题；其他值视为全部
+    const modeFilter =
+      req.query.mode === 'spelling' ? 'spelling' : req.query.mode === 'choice' ? 'choice' : '';
+    const where = modeFilter ? 'owner = ? AND mode = ?' : 'owner = ?';
+    const whereParams = modeFilter ? [cid, modeFilter] : [cid];
 
-    const total =
-      dbQueryAll('SELECT COUNT(*) AS c FROM quiz_record WHERE owner = ?', [cid])[0]?.c ?? 0;
+    const total = dbQueryAll(`SELECT COUNT(*) AS c FROM quiz_record WHERE ${where}`, whereParams)[0]
+      ?.c ?? 0;
     const rows = dbQueryAll(
       `SELECT id, mode, question_count, answered_count, correct_count, created_at
        FROM quiz_record
-       WHERE owner = ?
+       WHERE ${where}
        ORDER BY id DESC
        LIMIT ? OFFSET ?`,
-      [cid, pageSize, (page - 1) * pageSize]
+      [...whereParams, pageSize, (page - 1) * pageSize]
     );
 
     res.json({
@@ -2962,6 +2992,39 @@ app.get('/api/quiz/history/:id', (req, res) => {
   } catch (error) {
     console.error('Error fetching quiz history detail:', error);
     res.status(500).json({ error: '获取测验详情失败' });
+  }
+});
+
+app.delete('/api/quiz/history', (req, res) => {
+  try {
+    const cid = clientIdOf(res);
+    const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const parsedIds = rawIds
+      .map((value) => Number.parseInt(String(value), 10))
+      .filter((id): id is number => Number.isFinite(id) && id > 0);
+    const ids = [...new Set(parsedIds)];
+    if (ids.length === 0) return res.status(400).json({ error: '请选择要删除的测验记录' });
+
+    // 只删除属于当前设备的记录；多设备共用服务端时不会误删别人数据
+    const placeholders = ids.map(() => '?').join(', ');
+    const owned = dbQueryAll(
+      `SELECT id FROM quiz_record WHERE owner = ? AND id IN (${placeholders})`,
+      [cid, ...ids]
+    ).map((row: any) => Number(row.id));
+    if (owned.length === 0) return res.status(404).json({ error: '测验记录不存在' });
+
+    // 先删逐题明细再删汇总，避免留下孤儿数据
+    dbRunBatch(
+      owned.flatMap((id) => [
+        { sql: 'DELETE FROM quiz_record_item WHERE record_id = ?', params: [id] },
+        { sql: 'DELETE FROM quiz_record WHERE id = ? AND owner = ?', params: [id, cid] },
+      ])
+    );
+
+    res.json({ success: true, deleted: owned.length });
+  } catch (error) {
+    console.error('Error deleting quiz history:', error);
+    res.status(500).json({ error: '删除测验记录失败' });
   }
 });
 

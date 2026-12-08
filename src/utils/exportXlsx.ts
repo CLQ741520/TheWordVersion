@@ -1,7 +1,12 @@
 import * as XLSX from "xlsx-js-style";
 import type { WordInfo } from "@/services/wordInfoService";
 import type { RecognitionWordItem } from "@/types/recognition";
-import type { ActivityResponse, StatsResponse, WordbookItem } from "@/types/study";
+import type {
+  ActivityResponse,
+  QuizHistoryDetail,
+  StatsResponse,
+  WordbookItem,
+} from "@/types/study";
 import { saveWorkbook } from "@/utils/saveFile";
 
 export async function exportWordInfoToXlsx(words: WordInfo[]): Promise<void> {
@@ -255,6 +260,100 @@ export async function exportRecognitionToXlsx(items: RecognitionWordItem[]): Pro
   const workbook = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(workbook, worksheet, "识别单词");
   await saveWorkbook(workbook, `识别单词_${new Date().toISOString().slice(0, 10)}.xlsx`);
+}
+
+/** 导出选中的测验历史：每条记录展开为逐题作答明细 */
+export async function exportQuizHistoryToXlsx(records: QuizHistoryDetail[]): Promise<void> {
+  if (records.length === 0) return;
+
+  const typeLabels: Record<string, string> = {
+    en2zh: "英译中",
+    zh2en: "中译英",
+    spelling: "拼写",
+  };
+  const header = [
+    "测验时间",
+    "测验题型",
+    "题号",
+    "单词",
+    "音标",
+    "中译",
+    "题目类型",
+    "你的答案",
+    "正确答案",
+    "结果",
+  ];
+  const data: (string | number)[][] = [];
+  for (const record of records) {
+    record.items.forEach((item, index) => {
+      data.push([
+        record.createdAt || "",
+        record.mode === "spelling" ? "挖空题" : "选择题",
+        index + 1,
+        item.word || "",
+        item.phonetic || "",
+        item.translation || "",
+        typeLabels[item.type] ?? item.type,
+        item.userAnswer || "未作答",
+        item.answer || "",
+        item.correct ? "正确" : "错误",
+      ]);
+    });
+  }
+  if (data.length === 0) return;
+
+  const worksheet = XLSX.utils.aoa_to_sheet([header, ...data]);
+  const range = XLSX.utils.decode_range(worksheet["!ref"] || "A1:J1");
+
+  const border = {
+    top: { style: "thin" },
+    bottom: { style: "thin" },
+    left: { style: "thin" },
+    right: { style: "thin" },
+  } as const;
+  // 单词、音标、正确答案使用 Times New Roman，其余中文列用宋体
+  const latinCols = [3, 4, 8];
+
+  for (let row = range.s.r; row <= range.e.r; row++) {
+    for (let col = range.s.c; col <= range.e.c; col++) {
+      const address = XLSX.utils.encode_cell({ r: row, c: col });
+      const cell = worksheet[address];
+      if (!cell) continue;
+      if (row === 0) {
+        cell.s = {
+          font: { name: "SimSun", sz: 14, bold: true },
+          alignment: { horizontal: "center", vertical: "center" },
+          fill: { fgColor: { rgb: "E0E0E0" } },
+          border,
+        };
+      } else {
+        cell.s = {
+          font: { name: latinCols.includes(col) ? "Times New Roman" : "SimSun", sz: 14 },
+          alignment: { horizontal: "center", vertical: "center", wrapText: true },
+          border,
+        };
+      }
+    }
+  }
+
+  const widths = autoColumnWidths(header, data, 14);
+  worksheet["!cols"] = widths.map((wch) => ({ wch }));
+  const heights: number[] = [];
+  for (let row = range.s.r; row <= range.e.r; row++) {
+    let maxHeight = 24;
+    for (let col = range.s.c; col <= range.e.c; col++) {
+      const address = XLSX.utils.encode_cell({ r: row, c: col });
+      const value = worksheet[address]?.v ?? "";
+      const lines = Math.ceil((calculateWidth(value) * (14 / 11)) / (widths[col] || 10));
+      maxHeight = Math.max(maxHeight, lines * 20 + 4);
+    }
+    heights.push(maxHeight);
+  }
+  worksheet["!rows"] = heights.map((h) => ({ hpx: h }));
+
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, worksheet, "测验历史");
+  await saveWorkbook(workbook, `测验历史_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 /** 把单词挖空：保留每个字母序列的首字母，其余替换为下划线 */

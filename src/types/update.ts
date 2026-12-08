@@ -37,11 +37,16 @@ export interface UpdateState {
   error: string | null;
   suppressed: boolean;
   prompt: boolean;
-  origin: "startup" | "manual";
+  origin: "startup" | "foreground" | "manual";
   autoDownload: boolean;
   silentUpdate: boolean;
   downloadUrl: string | null;
   manifestUrl: string;
+  /** Android 原生端使用的 versionCode，Web/Electron 下为空 */
+  currentVersionCode?: number;
+  latestVersionCode?: number;
+  /** Android 原生错误码，例如 INSTALL_PERMISSION */
+  errorCode?: string | null;
 }
 
 export interface UpdateSettings {
@@ -49,6 +54,9 @@ export interface UpdateSettings {
   silentUpdate: boolean;
   skippedVersion?: string;
   mutedVersion?: string;
+  /** Android 按 versionCode 记录，跳过/静默只影响当前版本 */
+  skippedVersionCode?: number;
+  mutedVersionCode?: number;
 }
 
 export interface AppInfo {
@@ -66,10 +74,13 @@ export interface AppInfo {
   updatesRepoUrl: string;
   manifestUrl: string;
   updateSupported: boolean;
+  versionCode?: number;
 }
 
 export interface AsyWLUpdateBridge {
-  isElectron: true;
+  isElectron: boolean;
+  /** electron = 桌面主进程桥；android = Capacitor 原生插件桥 */
+  platform?: "electron" | "android";
   getAppInfo: () => Promise<AppInfo>;
   updateGetState: () => Promise<UpdateState>;
   updateGetSettings: () => Promise<UpdateSettings>;

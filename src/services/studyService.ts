@@ -82,13 +82,29 @@ export async function submitQuizResult(
   }
 }
 
-/** 分页获取测验历史（按时间倒序） */
-export async function fetchQuizHistory(page = 1, pageSize = 15): Promise<QuizHistoryResponse> {
+/** 分页获取测验历史（按时间倒序），可按题型筛选 */
+export async function fetchQuizHistory(
+  page = 1,
+  pageSize = 15,
+  mode?: QuizMode
+): Promise<QuizHistoryResponse> {
   try {
-    const response = await axios.get(`${API_BASE}/quiz/history`, { params: { page, pageSize } });
+    const response = await axios.get(`${API_BASE}/quiz/history`, {
+      params: { page, pageSize, ...(mode ? { mode } : {}) },
+    });
     return response.data;
   } catch (error) {
     throw new Error(toErrorMessage(error, "获取测验历史失败"));
+  }
+}
+
+/** 批量删除测验历史（只允许删除当前设备的记录） */
+export async function deleteQuizHistory(ids: number[]): Promise<{ deleted: number }> {
+  try {
+    const response = await axios.delete(`${API_BASE}/quiz/history`, { data: { ids } });
+    return response.data;
+  } catch (error) {
+    throw new Error(toErrorMessage(error, "删除测验记录失败"));
   }
 }
 

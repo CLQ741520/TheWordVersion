@@ -541,7 +541,7 @@ export default function WordbookPage() {
                         aria-label={`选择 ${item.word}`}
                       />
                     </td>
-                    <td>
+                    <td className="word-col">
                       <div className="word-cell">
                         <strong>{item.word}</strong>
                         <div className="phonetic-row tight">
@@ -575,12 +575,12 @@ export default function WordbookPage() {
                       </div>
                     </td>
                     <td className="meaning-cell">{item.translation || "—"}</td>
-                    <td>
+                    <td className="status-col">
                       <span className={`status-pill ${item.status}`}>
                         {item.status === "mastered" ? "已掌握" : "学习中"}
                       </span>
                     </td>
-                    <td>
+                    <td className="accuracy-col">
                       <div className="mastery-cell">
                         <div className="mastery-bar">
                           <span style={{ width: `${accuracy ?? 0}%` }} />
@@ -613,7 +613,7 @@ export default function WordbookPage() {
                 );
               })}
               {loading && (
-                <tr>
+                <tr className="table-status-row">
                   <td colSpan={7} className="table-empty">
                     <Loader2 className="icon animate-spin" strokeWidth={1.8} />
                     正在加载…
@@ -621,7 +621,7 @@ export default function WordbookPage() {
                 </tr>
               )}
               {!loading && items.length === 0 && (
-                <tr>
+                <tr className="table-status-row">
                   <td colSpan={7} className="table-empty">
                     <BookOpen className="icon" strokeWidth={1.8} />
                     {debouncedQ || status

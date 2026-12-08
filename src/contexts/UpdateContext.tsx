@@ -4,10 +4,12 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
+import { createMobileBridge } from "@/services/mobileUpdater";
 import type {
   AppInfo,
   AsyWLUpdateBridge,
@@ -57,9 +59,19 @@ const BROWSER_INFO: AppInfo = {
 };
 
 function useAppUpdate() {
-  const bridge: AsyWLUpdateBridge | undefined =
-    typeof window !== "undefined" ? window.asywl : undefined;
-  const supported = Boolean(bridge?.isElectron);
+  // Electron 桥优先；Android 原生壳里用 Capacitor 插件桥；浏览器两者都没有。
+  const electronBridge = useMemo<AsyWLUpdateBridge | undefined>(
+    () => (typeof window !== "undefined" ? window.asywl : undefined),
+    []
+  );
+  const mobileBridge = useMemo(() => createMobileBridge(), []);
+  const bridge = electronBridge ?? mobileBridge ?? undefined;
+  const supported = Boolean(bridge);
+  const platform: "electron" | "android" | "web" = bridge
+    ? bridge.isElectron
+      ? "electron"
+      : "android"
+    : "web";
   const [info, setInfo] = useState<AppInfo>(BROWSER_INFO);
   const [state, setState] = useState<UpdateState>(EMPTY_STATE);
   const [settings, setSettings] = useState<UpdateSettings>({
@@ -92,9 +104,42 @@ function useAppUpdate() {
       }));
     });
 
+    // Android：等 WebView 挂载完成后再做冷启动检查，原生 check 完成后会推送弹窗状态。
+    let startupTimer: number | undefined;
+    if (!bridge.isElectron) {
+      startupTimer = window.setTimeout(() => {
+        if (!alive) return;
+        void bridge
+          .updateCheck(false)
+          .then((next) => {
+            if (alive) setState(next);
+          })
+          .catch(() => {});
+      }, 1500);
+    }
+
     return () => {
       alive = false;
+      if (startupTimer) window.clearTimeout(startupTimer);
       off();
+    };
+  }, [bridge]);
+
+  // Android 从后台回前台时，同步原生侧可能在暂停期间变化的状态。
+  useEffect(() => {
+    if (!bridge || bridge.isElectron) return;
+    const sync = () => {
+      if (document.visibilityState !== "visible") return;
+      void bridge
+        .updateGetState()
+        .then(setState)
+        .catch(() => {});
+    };
+    window.addEventListener("focus", sync);
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      window.removeEventListener("focus", sync);
+      document.removeEventListener("visibilitychange", sync);
     };
   }, [bridge]);
 
@@ -162,7 +207,12 @@ function useAppUpdate() {
       if (!bridge) return;
       const next = await bridge.updateSetSilentUpdate(value);
       setSettings((prev) => ({ ...prev, ...next }));
-      setState((prev) => ({ ...prev, silentUpdate: next.silentUpdate }));
+      // Android 上开启静默更新会联动开启自动下载，这里同步保持界面一致。
+      setState((prev) => ({
+        ...prev,
+        silentUpdate: next.silentUpdate,
+        autoDownload: next.autoDownload,
+      }));
     },
     [bridge]
   );
@@ -182,6 +232,7 @@ function useAppUpdate() {
 
   return {
     supported,
+    platform,
     info,
     state,
     settings,

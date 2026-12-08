@@ -86,6 +86,11 @@ export function UpdatePrompt() {
           {s.status === "downloading" && (
             <p className="update-hint">正在下载安装包，下载完成后会自动校验 SHA256。</p>
           )}
+          {update.platform === "android" && s.status === "downloaded" && (
+            <p className="update-hint">
+              点「立即安装」会打开系统安装界面，请允许 AsyWL 安装未知来源应用。
+            </p>
+          )}
 
           {s.error && <p className="update-error">{s.error}</p>}
           {s.suppressed && !force && (

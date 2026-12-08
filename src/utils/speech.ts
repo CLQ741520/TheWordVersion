@@ -1,5 +1,12 @@
 import { toast } from "sonner";
 
+import {
+  canUseNativeSpeech,
+  nativeSpeechMessage,
+  speakNative,
+  stopNativeSpeech,
+} from "@/services/mobileSpeech";
+
 export type Accent = "US" | "UK";
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
@@ -16,11 +23,15 @@ if (typeof window !== "undefined" && "speechSynthesis" in window) {
 }
 
 export function canSpeak(): boolean {
+  // Android WebView 没有 speechSynthesis，改由原生 TextToSpeech 插件朗读。
+  if (canUseNativeSpeech()) return true;
   return typeof window !== "undefined" && "speechSynthesis" in window;
 }
 
 /** 系统是否至少提供一个英语语音（中文 Windows 常见为没有） */
 export function hasEnglishVoice(): boolean {
+  // 原生端在真正朗读时精确检测，这里不阻塞按钮。
+  if (canUseNativeSpeech()) return true;
   if (!canSpeak()) return false;
   if (cachedVoices.length === 0) loadVoices();
   return cachedVoices.some((item) => item.lang.toLowerCase().startsWith("en"));
@@ -108,8 +119,18 @@ function playPronunciationAudio(text: string, accent: Accent): Promise<boolean> 
       resolve(ok);
     };
     const timer = window.setTimeout(() => {
-      // 弱网或音频被拦截时，迟迟没有可播放数据就回落到系统语音
-      if (audio.readyState < 2) finish(false);
+      // 弱网或音频被拦截时，迟迟没有可播放数据就回落到系统语音。
+      // 同时彻底停掉这个音频，避免它稍后开始播放、与兜底语音重叠。
+      if (audio.readyState < 2) {
+        try {
+          audio.pause();
+          audio.removeAttribute("src");
+          audio.load();
+        } catch {
+          // ignore
+        }
+        finish(false);
+      }
     }, 3000);
 
     audio.preload = "auto";
@@ -122,11 +143,52 @@ function playPronunciationAudio(text: string, accent: Accent): Promise<boolean> 
   });
 }
 
-/** 朗读单词；优先词典原声，失败时回落到系统语音合成 */
+let warnedNativeAccent = false;
+let warnedNativeFallback = false;
+
+/** 原生 TTS 只在在线词典发音不可用时兜底，语速比系统默认更慢一些。 */
+const NATIVE_FALLBACK_RATE = 0.8;
+
+function speakNativeWord(text: string, accent: Accent): void {
+  if (!warnedNativeFallback) {
+    warnedNativeFallback = true;
+    toast.info("在线发音不可用，改用系统语音朗读");
+  }
+  void speakNative(text, accent, NATIVE_FALLBACK_RATE)
+    .then((result) => {
+      if (result.fellBack && !warnedNativeAccent) {
+        warnedNativeAccent = true;
+        toast.info("系统未安装对应口音语音包，暂用默认英语语音朗读");
+      }
+    })
+    .catch((error: unknown) => {
+      const code = (error as { code?: string } | null)?.code;
+      if (code === "TTS_DESTROYED") return;
+      if (code === "TTS_INVALID_TEXT") {
+        toast.error("朗读文本过长，请重试");
+        return;
+      }
+      toast.error(nativeSpeechMessage(code));
+    });
+}
+
+/**
+ * 朗读单词。与原版跟读页一致：优先播放有道词典原声
+ * （真人语速自然，type=1/2 区分英式与美式）；Android 上在线音频失败时
+ * 才回落到原生 TTS，其他环境回落到 speechSynthesis。
+ */
 export function speakWord(text: string, accent: Accent = "US"): boolean {
   if (!text.trim()) return false;
+  if (canUseNativeSpeech()) {
+    // 停掉可能还在播放的原生朗读，避免与词典原声重叠。
+    void stopNativeSpeech();
+  }
   void playPronunciationAudio(text, accent).then((ok) => {
     if (ok) return;
+    if (canUseNativeSpeech()) {
+      speakNativeWord(text.trim(), accent);
+      return;
+    }
     if (!speakWithSynthesis(text, accent) && !canSpeak()) {
       toast.error("当前浏览器不支持语音播放，请使用 Chrome / Edge 浏览器或桌面版");
     }
