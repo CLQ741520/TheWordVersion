@@ -230,10 +230,22 @@ export function speakWord(text: string, accent: Accent = "US"): boolean {
   return true;
 }
 
-/** 从识别文本中取与目标词最接近的片段，返回 0–100 的相似度 */
+function similarity(a: string, b: string): number {
+  const distance = levenshtein(a, b);
+  return Math.max(0, Math.round((1 - distance / Math.max(a.length, b.length, 1)) * 100));
+}
+
+/** 去掉常见词形后缀，让 apples/apple、played/play 这类形态也能匹配 */
+function stem(word: string): string {
+  if (word.length <= 4) return word;
+  return word.replace(/(ing|ed|es|s)$/, "");
+}
+
+/** 从识别文本中取与目标词最接近的片段，返回 0–100 的相似度；空结果记 0 分 */
 export function scorePronunciation(target: string, alternatives: string[]): number {
   const expected = target.toLowerCase().replace(/[^a-z']/g, "");
   if (!expected) return 0;
+  const expectedStem = stem(expected);
 
   let best = 0;
   for (const alternative of alternatives) {
@@ -241,9 +253,17 @@ export function scorePronunciation(target: string, alternatives: string[]): numb
     if (!heard) continue;
     const candidates = [heard, ...heard.split(/\s+/).filter(Boolean)];
     for (const candidate of candidates) {
-      const distance = levenshtein(expected, candidate.replace(/[^a-z']/g, ""));
-      const score = Math.round((1 - distance / Math.max(expected.length, candidate.length, 1)) * 100);
-      best = Math.max(best, Math.max(0, score));
+      const cleaned = candidate.replace(/[^a-z']/g, "");
+      if (!cleaned) continue;
+      best = Math.max(best, similarity(expected, cleaned));
+      const cleanedStem = stem(cleaned);
+      if (expectedStem !== expected || cleanedStem !== cleaned) {
+        best = Math.max(best, similarity(expectedStem, cleanedStem));
+      }
+      // 引擎把单词连写进更长片段（如 applepie）时给一个合理的部分分
+      if (expected.length >= 4 && cleaned.includes(expected)) {
+        best = Math.max(best, 90);
+      }
     }
   }
   return best;

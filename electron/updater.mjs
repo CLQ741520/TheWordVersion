@@ -24,6 +24,8 @@ let settings = {
   silentUpdate: false,
   skippedVersion: "",
   mutedVersion: "",
+  /** 当前版本对应的安装包 SHA-256，用于识别「同版本号重新打包」 */
+  managedPackage: null,
 };
 let settingsFile = "";
 let downloadAbort = null;
@@ -69,6 +71,14 @@ function updatesDisabled() {
   return process.env.ASYWL_DISABLE_UPDATE_CHECK === "1" || process.platform !== "win32";
 }
 
+function normalizeManagedPackage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const version = String(raw.version || "").trim();
+  const sha256 = String(raw.sha256 || "").trim().toLowerCase();
+  if (!version || !/^[a-f0-9]{64}$/.test(sha256)) return null;
+  return { version, sha256 };
+}
+
 function loadSettings() {
   settingsFile = path.join(dataDir(), "update-settings.json");
   try {
@@ -79,6 +89,7 @@ function loadSettings() {
       silentUpdate: Boolean(raw?.silentUpdate),
       skippedVersion: String(raw?.skippedVersion || ""),
       mutedVersion: String(raw?.mutedVersion || ""),
+      managedPackage: normalizeManagedPackage(raw?.managedPackage),
     };
   } catch {
     settings = {
@@ -86,6 +97,7 @@ function loadSettings() {
       silentUpdate: false,
       skippedVersion: "",
       mutedVersion: "",
+      managedPackage: null,
     };
   }
 }
@@ -189,9 +201,9 @@ async function check({ manual = false } = {}) {
 
   const current = app.getVersion();
   currentSetup = manifest.setup;
-  if (!core.isNewer(current, manifest.version)) {
-    currentSetup = null;
-    return setState({
+
+  const upToDate = () =>
+    setState({
       status: "up-to-date",
       currentVersion: current,
       latestVersion: manifest.version,
@@ -206,6 +218,28 @@ async function check({ manual = false } = {}) {
       prompt: false,
       error: null,
     });
+
+  if (current === manifest.version) {
+    const known = settings.managedPackage;
+    if (!known || known.version !== current) {
+      // 首次使用该机制或刚手动安装：记录当前版本对应的安装包，不误报更新
+      settings.managedPackage = { version: current, sha256: manifest.setup.sha256 };
+      await saveSettings();
+      currentSetup = null;
+      return upToDate();
+    }
+    if (known.sha256 === manifest.setup.sha256) {
+      currentSetup = null;
+      return upToDate();
+    }
+    // 同版本号但安装包 SHA 不同：视为重新发布，继续走 available 流程
+  } else if (!core.isNewer(current, manifest.version)) {
+    currentSetup = null;
+    return upToDate();
+  } else {
+    // 记录新版本对应的安装包，安装后用于同版本比对
+    settings.managedPackage = { version: manifest.version, sha256: manifest.setup.sha256 };
+    await saveSettings();
   }
 
   const suppressed = !manifest.force && isSkippedOrMuted(manifest.version);

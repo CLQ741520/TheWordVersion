@@ -66,6 +66,8 @@ public class MobileUpdaterPlugin extends Plugin {
     private volatile HttpURLConnection activeConnection;
     private boolean resumedOnce = false;
     private long lastForegroundCheckAt = 0;
+    /** 当前安装包 SHA-256，用于识别「同版本号重新打包」。 */
+    private String cachedCurrentApkSha;
 
     // ---------------------------------------------------------------- 生命周期
 
@@ -442,7 +444,13 @@ public class MobileUpdaterPlugin extends Plugin {
                 latestManifest = manifest;
                 prefs().edit().putString("manifest_json", manifest.toString()).apply();
 
-                if (info.versionCode <= currentCode) {
+                // 同版本号但安装包 SHA 不同：视为重新打包，允许覆盖安装。
+                boolean sameVersionRepack = info.versionCode == currentCode
+                        && info.sha256 != null
+                        && !info.sha256.isEmpty()
+                        && !info.sha256.equalsIgnoreCase(currentApkSha256());
+                if (info.versionCode < currentCode
+                        || (info.versionCode == currentCode && !sameVersionRepack)) {
                     put(snapshot, "status", "up-to-date");
                     put(snapshot, "prompt", false);
                     put(snapshot, "suppressed", false);
@@ -809,6 +817,16 @@ public class MobileUpdaterPlugin extends Plugin {
         }
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         return digest.digest(signatures[0].toByteArray());
+    }
+
+    private String currentApkSha256() {
+        if (cachedCurrentApkSha != null) return cachedCurrentApkSha;
+        try {
+            cachedCurrentApkSha = sha256(new File(getContext().getPackageCodePath()));
+        } catch (Exception error) {
+            cachedCurrentApkSha = "";
+        }
+        return cachedCurrentApkSha;
     }
 
     private static String sha256(File file) throws Exception {

@@ -29,12 +29,13 @@ import java.util.ArrayList;
 @CapacitorPlugin(name = "MobileSpeechRecognizer")
 public class MobileSpeechRecognizerPlugin extends Plugin {
 
-    private static final long TIMEOUT_MS = 12000L;
+    private static final long TIMEOUT_MS = 7000L;
 
     private final Handler main = new Handler(Looper.getMainLooper());
 
     private SpeechRecognizer recognizer;
     private PluginCall pending;
+    private ArrayList<String> latestPartial;
     private long token;
 
     @PluginMethod
@@ -56,6 +57,7 @@ public class MobileSpeechRecognizerPlugin extends Plugin {
 
         final long current = ++token;
         pending = call;
+        latestPartial = null;
         recognizer = SpeechRecognizer.createSpeechRecognizer(getContext());
         recognizer.setRecognitionListener(new RecognitionListener() {
             @Override
@@ -80,6 +82,12 @@ public class MobileSpeechRecognizerPlugin extends Plugin {
 
             @Override
             public void onPartialResults(Bundle partialResults) {
+                if (current != token) return;
+                ArrayList<String> partial =
+                        partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                if (partial != null && !partial.isEmpty()) {
+                    latestPartial = partial;
+                }
             }
 
             @Override
@@ -101,8 +109,8 @@ public class MobileSpeechRecognizerPlugin extends Plugin {
                 if (current != token) return;
                 if (error == SpeechRecognizer.ERROR_NO_MATCH
                         || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                    // 没识别到任何音：返回空列表，前端按 0 分处理。
-                    resolveMatches(null, null);
+                    // 没有最终结果时优先用部分结果评分；实在没有才返回空（前端记 0 分）。
+                    resolveMatches(latestPartial, null);
                     return;
                 }
                 rejectWithError(error);
@@ -116,7 +124,12 @@ public class MobileSpeechRecognizerPlugin extends Plugin {
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag);
         intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag);
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        // 读完单词后尽快结束，避免引擎持续监听环境音导致「长时间无结果」。
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1000L);
+        intent.putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L);
+        intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 1000L);
         intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getContext().getPackageName());
 
         try {
@@ -128,8 +141,8 @@ public class MobileSpeechRecognizerPlugin extends Plugin {
 
         main.postDelayed(() -> {
             if (current != token) return;
-            // 超时按「未识别」结算，避免前端一直等待。
-            resolveMatches(null, null);
+            // 超时优先用已收到的部分结果评分；没有部分结果才按「未识别」结算。
+            resolveMatches(latestPartial, null);
         }, TIMEOUT_MS);
     }
 
