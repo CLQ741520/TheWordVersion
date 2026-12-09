@@ -23,9 +23,17 @@ function fail(message) {
 }
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-const parsed = /^(\d+)\.(\d+)\.(\d+)$/.exec(String(pkg.version));
-if (!parsed) fail(`package.json version 无效：${pkg.version}`);
-const expectedCode = Number(parsed[1]) * 10000 + Number(parsed[2]) * 100 + Number(parsed[3]);
+const expectVersionIndex = process.argv.indexOf("--expect-version");
+const expectVersion =
+  expectVersionIndex >= 0 && process.argv[expectVersionIndex + 1]
+    ? String(process.argv[expectVersionIndex + 1])
+    : String(pkg.version);
+const parsed = /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(expectVersion);
+if (!parsed) fail(`期望版本号无效：${expectVersion}`);
+const baseCode = Number(parsed[1]) * 10000 + Number(parsed[2]) * 100 + Number(parsed[3]);
+const repair = parsed[4] === undefined ? null : Number(parsed[4]);
+const expectedCode =
+  repair !== null ? baseCode * 100 + repair : baseCode >= 10307 ? baseCode * 100 : baseCode;
 
 const apk = path.resolve(
   process.argv[2] || path.join(root, "android", "app", "build", "outputs", "apk", "debug", "app-debug.apk")
@@ -70,8 +78,8 @@ if (packageName !== EXPECTED_PACKAGE) fail(`包名不匹配：${packageName}`);
 if (Number(versionCode) !== expectedCode) {
   fail(`versionCode 不匹配：APK 为 ${versionCode}，期望 ${expectedCode}`);
 }
-if (versionName !== pkg.version) {
-  fail(`versionName 不匹配：APK 为 ${versionName}，期望 ${pkg.version}`);
+if (versionName !== expectVersion) {
+  fail(`versionName 不匹配：APK 为 ${versionName}，期望 ${expectVersion}`);
 }
 
 const permissions = run(aapt2, ["dump", "permissions", apk]);

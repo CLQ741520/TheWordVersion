@@ -94,6 +94,42 @@ function main() {
     notes: notesMap[v].notes,
   }));
 
+  // 当天的修复包（可选）：功能与主包一致，仅版本号更高，供已装主版本的用户覆盖安装。
+  let repair = null;
+  const repairSetupArg = arg("repair-setup", "");
+  const repairVersion = arg("repair-version", "");
+  if (repairSetupArg || repairVersion) {
+    if (!repairSetupArg || !repairVersion) {
+      console.error("--repair-setup 与 --repair-version 必须同时提供");
+      process.exitCode = 1;
+      return;
+    }
+    const repairFile = path.resolve(repairSetupArg);
+    if (!fs.existsSync(repairFile)) {
+      console.error(`找不到修复版安装包：${repairFile}`);
+      process.exitCode = 1;
+      return;
+    }
+    const repairSize = fs.statSync(repairFile).size;
+    const repairSha = sha256File(repairFile);
+    const repairUrl = arg(
+      "repair-url",
+      url.replace(/\/[^/]+$/, `/${path.basename(repairFile)}`)
+    );
+    const repairEntry = notesMap[repairVersion] || current;
+    repair = {
+      version: repairVersion,
+      releasedAt: String(repairEntry.date || current.date || ""),
+      force: hasFlag("force"),
+      notes: Array.isArray(repairEntry.notes) ? repairEntry.notes : current.notes,
+      setup: {
+        url: repairUrl,
+        size: repairSize,
+        sha256: repairSha,
+      },
+    };
+  }
+
   const manifest = {
     version,
     releasedAt: String(current.date || ""),
@@ -105,6 +141,7 @@ function main() {
       size,
       sha256,
     },
+    ...(repair ? { repair } : {}),
   };
 
   // 提前按 App 的规则校验一遍，避免生成一个客户端不认的清单

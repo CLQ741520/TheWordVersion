@@ -41,12 +41,25 @@ const args = process.argv.slice(2);
 const force = args.includes("--force");
 const apkArgIndex = args.indexOf("--apk");
 const apkArg = apkArgIndex >= 0 ? args[apkArgIndex + 1] : null;
+const repairArgIndex = args.indexOf("--repair-version");
+const repairVersion =
+  repairArgIndex >= 0 ? String(args[repairArgIndex + 1] || "").trim() : "";
+
+function versionCodeOf(value) {
+  const parsed = /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(value);
+  if (!parsed) return 0;
+  const base = Number(parsed[1]) * 10000 + Number(parsed[2]) * 100 + Number(parsed[3]);
+  return parsed[4] === undefined
+    ? base >= 10307
+      ? base * 100
+      : base
+    : base * 100 + Number(parsed[4]);
+}
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const version = String(pkg.version);
-const parsed = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
-if (!parsed) fail(`package.json version 无效：${version}`);
-const versionCode = Number(parsed[1]) * 10000 + Number(parsed[2]) * 100 + Number(parsed[3]);
+const versionCode = versionCodeOf(version);
+if (!versionCode) fail(`package.json version 无效：${version}`);
 
 let source = apkArg
   ? path.resolve(root, apkArg)
@@ -101,6 +114,49 @@ history.unshift({
   notes: entry.notes,
 });
 
+// 当天的修复包：功能与主包一致，仅版本号更高，供已装主版本的用户覆盖安装。
+let repair = null;
+if (repairVersion) {
+  const repairCode = versionCodeOf(repairVersion);
+  if (!repairCode || repairCode <= versionCode) {
+    fail(`修复版版本号无效或不大于主版本：${repairVersion}`);
+  }
+  const repairFile = path.join(releaseDir, `AsyWL-Android-${repairVersion}.apk`);
+  if (!fs.existsSync(repairFile)) fail(`找不到修复版 APK：${repairFile}`);
+  execFileSync(
+    process.execPath,
+    [
+      path.join(__dirname, "verify-android-apk.mjs"),
+      repairFile,
+      "--expect-version",
+      repairVersion,
+    ],
+    { stdio: "inherit" }
+  );
+  const repairSize = fs.statSync(repairFile).size;
+  const repairSha = await sha256File(repairFile);
+  let repairEntry = entry;
+  if (fs.existsSync(notesFile)) {
+    const all = JSON.parse(fs.readFileSync(notesFile, "utf8"));
+    if (all[repairVersion]) repairEntry = all[repairVersion];
+  }
+  repair = {
+    versionCode: repairCode,
+    versionName: repairVersion,
+    releasedAt: repairEntry.date || entry.date,
+    force,
+    notes:
+      Array.isArray(repairEntry.notes) && repairEntry.notes.length > 0
+        ? repairEntry.notes
+        : entry.notes,
+    apk: {
+      url: `${APK_BASE}/AsyWL-Android-${repairVersion}.apk`,
+      size: repairSize,
+      sha256: repairSha,
+    },
+  };
+}
+
 const manifest = {
   versionCode,
   versionName: version,
@@ -113,6 +169,7 @@ const manifest = {
     size,
     sha256,
   },
+  ...(repair ? { repair } : {}),
 };
 fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 

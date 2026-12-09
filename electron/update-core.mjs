@@ -40,12 +40,12 @@ export function compareVersions(a, b) {
       const x = Number.parseInt(n, 10);
       return Number.isFinite(x) ? x : 0;
     });
-    while (nums.length < 3) nums.push(0);
-    return { nums: nums.slice(0, 3), pre };
+    while (nums.length < 4) nums.push(0);
+    return { nums: nums.slice(0, 4), pre };
   };
   const x = parse(a);
   const y = parse(b);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     if (x.nums[i] !== y.nums[i]) return x.nums[i] > y.nums[i] ? 1 : -1;
   }
   // 有预发布后缀的比正式版小
@@ -114,25 +114,52 @@ export function normalizeManifest(raw, opts = {}) {
   const version = String(raw.version || "")
     .trim()
     .replace(/^v/i, "");
-  if (!/^\d+\.\d+\.\d+(?:[-+].*)?$/.test(version)) {
+  if (!/^\d+\.\d+\.\d+(?:\.\d+)?(?:[-+].*)?$/.test(version)) {
     throw new Error("更新清单里的版本号不合法");
   }
 
-  const setup = raw.setup && typeof raw.setup === "object" ? raw.setup : {};
-  const url = String(setup.url || "").trim();
-  if (!isHttpUrl(url, opts.allowHttp)) {
-    throw new Error("更新清单里的安装包地址不合法（只允许 HTTPS）");
-  }
+  const normalizeSetup = (rawSetup) => {
+    const setup = rawSetup && typeof rawSetup === "object" ? rawSetup : {};
+    const url = String(setup.url || "").trim();
+    if (!isHttpUrl(url, opts.allowHttp)) {
+      throw new Error("更新清单里的安装包地址不合法（只允许 HTTPS）");
+    }
 
-  const sha256 = String(setup.sha256 || "")
-    .trim()
-    .toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(sha256)) {
-    throw new Error("更新清单缺少合法的 SHA256");
-  }
+    const sha256 = String(setup.sha256 || "")
+      .trim()
+      .toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(sha256)) {
+      throw new Error("更新清单缺少合法的 SHA256");
+    }
 
-  const size = Number(setup.size);
-  if (Number.isFinite(size) && size < 0) throw new Error("安装包大小不合法");
+    const size = Number(setup.size);
+    if (Number.isFinite(size) && size < 0) throw new Error("安装包大小不合法");
+    return {
+      url,
+      size: Number.isFinite(size) ? size : null,
+      sha256,
+    };
+  };
+
+  let repair = null;
+  if (raw.repair && typeof raw.repair === "object") {
+    const repairVersion = String(raw.repair.version || "")
+      .trim()
+      .replace(/^v/i, "");
+    if (!/^\d+\.\d+\.\d+(?:\.\d+)?(?:[-+].*)?$/.test(repairVersion)) {
+      throw new Error("修复版版本号不合法");
+    }
+    if (compareVersions(repairVersion, version) <= 0) {
+      throw new Error("修复版版本号必须大于主版本");
+    }
+    repair = {
+      version: repairVersion,
+      releasedAt: String(raw.repair.releasedAt || "").trim(),
+      force: Boolean(raw.repair.force),
+      notes: cleanNotes(raw.repair.notes),
+      setup: normalizeSetup(raw.repair.setup),
+    };
+  }
 
   return {
     version,
@@ -140,11 +167,8 @@ export function normalizeManifest(raw, opts = {}) {
     force: Boolean(raw.force),
     notes: cleanNotes(raw.notes),
     history: cleanHistory(raw.history),
-    setup: {
-      url,
-      size: Number.isFinite(size) ? size : null,
-      sha256,
-    },
+    setup: normalizeSetup(raw.setup),
+    repair,
   };
 }
 

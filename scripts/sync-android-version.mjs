@@ -2,8 +2,11 @@
 /**
  * 把 package.json 的版本同步到 Android 构建配置。
  *
- * versionCode = major * 10000 + minor * 100 + patch
- *   1.3.2 -> 10302，1.4.0 -> 10400，2.0.0 -> 20000
+ * 版本号支持三段或四段：
+ *   1.3.6      -> versionCode 10306（历史版本保持原规则）
+ *   1.3.6.1    -> versionCode 1030601（当天修复版：base * 100 + 修复序号）
+ *   1.3.7      -> versionCode 1030700（新一天的主版本，避免小于 1.3.6.1）
+ *   1.4.0      -> versionCode 1040000
  *
  * 用法：
  *   node scripts/sync-android-version.mjs            # 写入 build.gradle
@@ -27,17 +30,22 @@ function fail(message) {
 
 const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
 const version = String(pkg.version ?? "");
-const parsed = /^(\d+)\.(\d+)\.(\d+)$/.exec(version);
+const parsed = /^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/.exec(version);
 if (!parsed) {
-  fail(`package.json version 必须是 x.y.z 形式，当前为 "${version}"`);
+  fail(`package.json version 必须是 x.y.z 或 x.y.z.n 形式，当前为 "${version}"`);
 }
 const major = Number(parsed[1]);
 const minor = Number(parsed[2]);
 const patch = Number(parsed[3]);
-if (minor >= 100 || patch >= 100) {
-  fail(`minor / patch 必须小于 100（当前 ${version}），否则 versionCode 会冲突`);
+const repair = parsed[4] === undefined ? null : Number(parsed[4]);
+if (minor >= 100 || patch >= 100 || (repair !== null && repair >= 100)) {
+  fail(`minor / patch / 修复序号必须小于 100（当前 ${version}），否则 versionCode 会冲突`);
 }
-const versionCode = major * 10000 + minor * 100 + patch;
+const base = major * 10000 + minor * 100 + patch;
+// 1.3.6 是旧规则下已发布的最后一个主版本；从 1.3.7 起主版本也带两位修复位，
+// 保证 1.3.7（1030700）大于同一天的 1.3.6.1（1030601）。
+const versionCode =
+  repair !== null ? base * 100 + repair : base >= 10307 ? base * 100 : base;
 
 let gradle = fs.readFileSync(gradlePath, "utf8");
 const codeMatch = /versionCode\s+(\d+)/.exec(gradle);

@@ -54,12 +54,14 @@ public class MobileUpdaterPlugin extends Plugin {
     private static final String USER_AGENT = "AsyWL-Android-Updater/1.0";
     private static final int MAX_MANIFEST_BYTES = 1024 * 1024;
     private static final long FOREGROUND_CHECK_INTERVAL_MS = 10 * 60 * 1000L;
-    private static final Pattern SEMVER = Pattern.compile("^(\\d+)\\.(\\d+)\\.(\\d+)$");
+    private static final Pattern SEMVER = Pattern.compile("^(\\d+)\\.(\\d+)\\.(\\d+)(?:\\.(\\d+))?$");
     private static final Pattern SHA256_PATTERN = Pattern.compile("^[0-9a-f]{64}$");
 
     private final Object lock = new Object();
     private JSObject snapshot;
     private JSObject latestManifest;
+    /** 本次检查选中的安装包（主包或当天修复包）。 */
+    private ManifestInfo activeTarget;
     private volatile boolean cancelRequested = false;
     private volatile boolean destroyRequested = false;
     private volatile boolean checkRunning = false;
@@ -428,44 +430,47 @@ public class MobileUpdaterPlugin extends Plugin {
             boolean autoDownload;
 
             synchronized (lock) {
+                ManifestInfo target = chooseTarget(info, currentCode);
+                activeTarget = target;
                 put(snapshot, "currentVersion", currentVersionName());
                 put(snapshot, "currentVersionCode", currentCode);
-                put(snapshot, "latestVersion", info.versionName);
-                put(snapshot, "latestVersionCode", info.versionCode);
-                put(snapshot, "releasedAt", info.releasedAt);
-                put(snapshot, "force", info.force);
-                put(snapshot, "notes", info.notes);
                 put(snapshot, "history", info.history);
-                put(snapshot, "size", info.size);
-                put(snapshot, "downloadUrl", info.url);
                 put(snapshot, "origin", origin);
                 put(snapshot, "error", null);
                 put(snapshot, "errorCode", null);
                 latestManifest = manifest;
                 prefs().edit().putString("manifest_json", manifest.toString()).apply();
 
-                // 同版本号但安装包 SHA 不同：视为重新打包，允许覆盖安装。
-                boolean sameVersionRepack = info.versionCode == currentCode
-                        && info.sha256 != null
-                        && !info.sha256.isEmpty()
-                        && !info.sha256.equalsIgnoreCase(currentApkSha256());
-                if (info.versionCode < currentCode
-                        || (info.versionCode == currentCode && !sameVersionRepack)) {
+                if (target == null) {
                     put(snapshot, "status", "up-to-date");
+                    put(snapshot, "latestVersion", info.versionName);
+                    put(snapshot, "latestVersionCode", info.versionCode);
+                    put(snapshot, "releasedAt", info.releasedAt);
+                    put(snapshot, "force", false);
+                    put(snapshot, "notes", new JSONArray());
+                    put(snapshot, "size", info.size);
+                    put(snapshot, "downloadUrl", null);
                     put(snapshot, "prompt", false);
                     put(snapshot, "suppressed", false);
                     put(snapshot, "progress", 0);
                     autoDownload = false;
                 } else {
-                    boolean suppressed = !info.force && isSuppressed(info.versionCode);
+                    boolean suppressed = !target.force && isSuppressed(target.versionCode);
                     boolean silent = prefs().getBoolean("silent_update", false);
+                    put(snapshot, "latestVersion", target.versionName);
+                    put(snapshot, "latestVersionCode", target.versionCode);
+                    put(snapshot, "releasedAt", target.releasedAt);
+                    put(snapshot, "force", target.force);
+                    put(snapshot, "notes", target.notes);
+                    put(snapshot, "size", target.size);
+                    put(snapshot, "downloadUrl", target.url);
                     put(snapshot, "status", "available");
                     put(snapshot, "suppressed", suppressed);
                     put(snapshot, "progress", 0);
                     // 手动检查总是展示结果；force 必须提醒；静默更新不弹启动提示。
-                    put(snapshot, "prompt", manual || info.force || (!suppressed && !silent));
+                    put(snapshot, "prompt", manual || target.force || (!suppressed && !silent));
                     boolean autoSetting = prefs().getBoolean("auto_download", false) || silent;
-                    autoDownload = autoSetting && (info.force || !suppressed);
+                    autoDownload = autoSetting && (target.force || !suppressed);
                 }
             }
             persist();
@@ -553,21 +558,29 @@ public class MobileUpdaterPlugin extends Plugin {
         long size;
         String url;
         String sha256;
+        /** 当天的修复包（可选）；功能与主包一致，仅版本号更高。 */
+        ManifestInfo repair;
     }
 
     private ManifestInfo validateManifest(JSObject manifest) throws Exception {
+        ManifestInfo info = parsePackageInfo(manifest);
+        info.history = limitArray(manifest.optJSONArray("history"), 50);
+
+        JSONObject repairJson = manifest.optJSONObject("repair");
+        if (repairJson != null) {
+            ManifestInfo repair = parsePackageInfo(repairJson);
+            if (repair.versionCode <= info.versionCode) {
+                throw new Exception("修复版 versionCode 必须大于主版本");
+            }
+            info.repair = repair;
+        }
+        return info;
+    }
+
+    private ManifestInfo parsePackageInfo(JSONObject manifest) throws Exception {
         int versionCode = manifest.optInt("versionCode", 0);
         String versionName = manifest.optString("versionName", "");
-        Matcher matcher = SEMVER.matcher(versionName);
-        if (!matcher.matches()) {
-            throw new Exception("更新清单的版本号格式无效");
-        }
-        int major = Integer.parseInt(matcher.group(1));
-        int minor = Integer.parseInt(matcher.group(2));
-        int patch = Integer.parseInt(matcher.group(3));
-        if (versionCode != major * 10000 + minor * 100 + patch || versionCode <= 0) {
-            throw new Exception("更新清单 versionCode 与 versionName 不一致");
-        }
+        validateVersionCode(versionName, versionCode);
 
         JSONObject apk = manifest.optJSONObject("apk");
         if (apk == null) {
@@ -593,11 +606,54 @@ public class MobileUpdaterPlugin extends Plugin {
         info.releasedAt = manifest.optString("releasedAt", "");
         info.force = manifest.optBoolean("force", false);
         info.notes = limitArray(manifest.optJSONArray("notes"), 30);
-        info.history = limitArray(manifest.optJSONArray("history"), 50);
         info.size = size;
         info.url = url;
         info.sha256 = sha256;
         return info;
+    }
+
+    private void validateVersionCode(String versionName, int versionCode) throws Exception {
+        Matcher matcher = SEMVER.matcher(versionName);
+        if (!matcher.matches()) {
+            throw new Exception("更新清单的版本号格式无效");
+        }
+        int major = Integer.parseInt(matcher.group(1));
+        int minor = Integer.parseInt(matcher.group(2));
+        int patch = Integer.parseInt(matcher.group(3));
+        Integer repair = matcher.group(4) == null ? null : Integer.parseInt(matcher.group(4));
+        int base = major * 10000 + minor * 100 + patch;
+        boolean codeOk = repair == null
+                ? (versionCode == base || versionCode == base * 100)
+                : versionCode == base * 100 + repair;
+        if (!codeOk || versionCode <= 0) {
+            throw new Exception("更新清单 versionCode 与 versionName 不一致");
+        }
+    }
+
+    /**
+     * 选择本次要安装的包：
+     * - 低于主版本的用户装主包（如 1.3.5 -> 1.3.6）；
+     * - 已装主版本的用户装当天修复包（如 1.3.6 -> 1.3.6.1）；
+     * - 已装修复包的用户不再提示。
+     */
+    private ManifestInfo chooseTarget(ManifestInfo info, int currentCode) {
+        ManifestInfo best = null;
+        if (info.versionCode > currentCode) {
+            best = info;
+        }
+        if (info.repair != null
+                && info.repair.versionCode > currentCode
+                && (best == null || info.repair.versionCode < best.versionCode)) {
+            best = info.repair;
+        }
+        if (best == null
+                && info.versionCode == currentCode
+                && info.sha256 != null
+                && !info.sha256.isEmpty()
+                && !info.sha256.equalsIgnoreCase(currentApkSha256())) {
+            best = info;
+        }
+        return best;
     }
 
     private static JSONArray limitArray(JSONArray source, int limit) {
@@ -636,24 +692,26 @@ public class MobileUpdaterPlugin extends Plugin {
     }
 
     private void performDownload() {
-        JSObject manifest;
-        int versionCode;
+        ManifestInfo selected;
         synchronized (lock) {
-            manifest = latestManifest;
-            versionCode = snapshot.optInt("latestVersionCode", 0);
+            selected = activeTarget;
+            if (selected == null && latestManifest != null) {
+                // 进程被回收后恢复：从已缓存的清单重新选择目标包
+                try {
+                    selected = chooseTarget(validateManifest(latestManifest), currentVersionCode());
+                    activeTarget = selected;
+                } catch (Exception ignored) {
+                }
+            }
         }
-        if (manifest == null || versionCode <= 0) {
+        if (selected == null || selected.versionCode <= 0) {
             markDownloadError("没有可下载的版本");
             return;
         }
-        JSONObject apk = manifest.optJSONObject("apk");
-        if (apk == null) {
-            markDownloadError("更新清单缺少安装包信息");
-            return;
-        }
-        String url = apk.optString("url", "");
-        String expectedSha = apk.optString("sha256", "").toLowerCase(Locale.ROOT);
-        long expectedSize = apk.optLong("size", 0);
+        int versionCode = selected.versionCode;
+        String url = selected.url;
+        String expectedSha = selected.sha256;
+        long expectedSize = selected.size;
 
         File dir = new File(getContext().getFilesDir(), APK_DIR);
         if (!dir.exists() && !dir.mkdirs()) {

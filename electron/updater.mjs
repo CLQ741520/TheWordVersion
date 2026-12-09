@@ -200,7 +200,6 @@ async function check({ manual = false } = {}) {
   }
 
   const current = app.getVersion();
-  currentSetup = manifest.setup;
 
   const upToDate = () =>
     setState({
@@ -219,44 +218,70 @@ async function check({ manual = false } = {}) {
       error: null,
     });
 
-  if (current === manifest.version) {
+  // 可用包：主版本与当天修复版，取大于当前版本的最小一个。
+  const candidates = [];
+  if (core.isNewer(current, manifest.version)) {
+    candidates.push({
+      version: manifest.version,
+      releasedAt: manifest.releasedAt,
+      force: manifest.force,
+      notes: manifest.notes,
+      setup: manifest.setup,
+    });
+  }
+  if (manifest.repair && core.isNewer(current, manifest.repair.version)) {
+    candidates.push({
+      version: manifest.repair.version,
+      releasedAt: manifest.repair.releasedAt,
+      force: manifest.repair.force,
+      notes: manifest.repair.notes,
+      setup: manifest.repair.setup,
+    });
+  }
+  candidates.sort((a, b) => core.compareVersions(a.version, b.version));
+  let target = candidates[0] ?? null;
+
+  // 同版本号重新打包：没有更高版本时，比较安装包 SHA。
+  if (!target && current === manifest.version) {
     const known = settings.managedPackage;
     if (!known || known.version !== current) {
-      // 首次使用该机制或刚手动安装：记录当前版本对应的安装包，不误报更新
       settings.managedPackage = { version: current, sha256: manifest.setup.sha256 };
       await saveSettings();
-      currentSetup = null;
-      return upToDate();
+    } else if (known.sha256 !== manifest.setup.sha256) {
+      target = {
+        version: manifest.version,
+        releasedAt: manifest.releasedAt,
+        force: manifest.force,
+        notes: manifest.notes,
+        setup: manifest.setup,
+      };
     }
-    if (known.sha256 === manifest.setup.sha256) {
-      currentSetup = null;
-      return upToDate();
-    }
-    // 同版本号但安装包 SHA 不同：视为重新发布，继续走 available 流程
-  } else if (!core.isNewer(current, manifest.version)) {
-    currentSetup = null;
-    return upToDate();
-  } else {
-    // 记录新版本对应的安装包，安装后用于同版本比对
-    settings.managedPackage = { version: manifest.version, sha256: manifest.setup.sha256 };
-    await saveSettings();
   }
 
-  const suppressed = !manifest.force && isSkippedOrMuted(manifest.version);
+  if (!target) {
+    currentSetup = null;
+    return upToDate();
+  }
+
+  currentSetup = target.setup;
+  settings.managedPackage = { version: target.version, sha256: target.setup.sha256 };
+  await saveSettings();
+
+  const suppressed = !target.force && isSkippedOrMuted(target.version);
   const next = setState({
     status: "available",
     currentVersion: current,
-    latestVersion: manifest.version,
-    releasedAt: manifest.releasedAt,
-    force: manifest.force,
-    notes: manifest.notes,
+    latestVersion: target.version,
+    releasedAt: target.releasedAt,
+    force: target.force,
+    notes: target.notes,
     history: manifest.history,
-    size: manifest.setup.size,
-    downloadUrl: manifest.setup.url,
+    size: target.setup.size,
+    downloadUrl: target.setup.url,
     suppressed,
     // 启动时提醒；手动检查只在「关于」里显示，不弹启动框。
     // 静默自动更新开启时不打断，强制更新除外。
-    prompt: origin === "startup" && (manifest.force || (!suppressed && !settings.silentUpdate)),
+    prompt: origin === "startup" && (target.force || (!suppressed && !settings.silentUpdate)),
     origin,
     error: null,
   });
