@@ -40,9 +40,12 @@ export function recordInstalledVersion(version: string): void {
 }
 
 /** 1.3.6.1 这类当天修复版归到主版本 1.3.6，避免更新日志被整段过滤掉 */
-function baseVersion(version: string): string {
-  const parts = version.trim().split(".");
-  return parts.length >= 4 ? parts.slice(0, 3).join(".") : version.trim();
+function baseVersion(version: unknown): string {
+  if (typeof version !== "string") return "";
+  const value = version.trim();
+  if (!value) return "";
+  const parts = value.split(".");
+  return parts.length >= 4 ? parts.slice(0, 3).join(".") : value;
 }
 
 /**

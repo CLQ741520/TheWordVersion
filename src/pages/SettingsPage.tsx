@@ -233,8 +233,21 @@ export default function SettingsPage() {
     update.info.version && update.info.version !== "—"
       ? update.info.version
       : updateState.currentVersion || APP_VERSION;
-  const allHistoryEntries: UpdateHistoryEntry[] = updateState.history.length
-    ? updateState.history
+  // Android 清单的历史条目字段是 versionName，桌面/Web 清单是 version，这里统一归一化。
+  const rawHistory = Array.isArray(updateState.history) ? updateState.history : [];
+  const normalizedHistory: UpdateHistoryEntry[] = rawHistory
+    .map((entry) => {
+      const raw = entry as UpdateHistoryEntry & { versionName?: string; releasedAt?: string };
+      return {
+        version: String(raw.version ?? raw.versionName ?? "").trim(),
+        date: String(raw.date ?? raw.releasedAt ?? "").trim(),
+        force: Boolean(raw.force),
+        notes: Array.isArray(raw.notes) ? raw.notes : [],
+      };
+    })
+    .filter((entry) => entry.version !== "");
+  const allHistoryEntries: UpdateHistoryEntry[] = normalizedHistory.length
+    ? normalizedHistory
     : updateState.latestVersion && updateState.notes.length
       ? [
           {
