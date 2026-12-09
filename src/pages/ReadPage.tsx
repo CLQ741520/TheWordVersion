@@ -3,8 +3,14 @@ import { ArrowLeft, ArrowRight, Mic, RefreshCw, RotateCcw, Volume2 } from "lucid
 import { toast } from "sonner";
 
 import { useLocalStorage } from "@/hooks/useLocalStorage";
+import {
+  canUseNativeRecognition,
+  nativeRecognitionMessage,
+  recognizeNative,
+} from "@/services/mobileSpeechRecognizer";
 import { fetchWordbook } from "@/services/wordbookService";
 import type { WordbookItem } from "@/types/study";
+import { isNativeApp } from "@/utils/saveFile";
 import { scorePronunciation, speakWord, type Accent } from "@/utils/speech";
 
 interface RecognitionResultItem {
@@ -66,7 +72,10 @@ export default function ReadPage() {
   const [audioUrls, setAudioUrls] = useState<Record<number, string>>({});
   const [audioError, setAudioError] = useState("");
 
-  const recognitionSupported = useMemo(() => Boolean(getRecognitionConstructor()), []);
+  const recognitionSupported = useMemo(
+    () => Boolean(getRecognitionConstructor()) || canUseNativeRecognition(),
+    []
+  );
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<RecognitionLike | null>(null);
@@ -129,8 +138,10 @@ export default function ReadPage() {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
       setAudioError(
         window.isSecureContext
-          ? "当前浏览器不支持录音，回放不可用"
-          : "当前为 HTTP 访问，浏览器禁止使用麦克风；请改用 HTTPS 地址打开，或使用桌面版安装包"
+          ? "当前环境不支持录音，回放不可用"
+          : isNativeApp()
+            ? "当前环境不允许使用麦克风，请检查应用权限后重试"
+            : "当前为 HTTP 访问，浏览器禁止使用麦克风；请改用 HTTPS 地址打开"
       );
       return;
     }
@@ -167,40 +178,80 @@ export default function ReadPage() {
           setAudioUrls((prev) => ({ ...prev, [wordId]: url }));
         }
       };
-      recorder.start();
-
-      const Recognition = getRecognitionConstructor();
-      if (Recognition) {
-        const recognition = new Recognition();
-        recognitionRef.current = recognition;
-        recognition.lang = accent === "UK" ? "en-GB" : "en-US";
-        recognition.interimResults = false;
-        recognition.maxAlternatives = 3;
-        recognition.onresult = (event) => {
-          const alternatives: string[] = [];
-          for (let i = event.resultIndex; i < event.results.length; i += 1) {
-            const result = event.results[i];
-            for (let j = 0; j < result.length; j += 1) {
-              alternatives.push(result[j].transcript);
-            }
-          }
-          const text = alternatives.map((item) => item.trim()).filter(Boolean).join(" / ");
-          setScores((prev) => ({ ...prev, [wordId]: scorePronunciation(word.word, alternatives) }));
-          if (text) setHeard((prev) => ({ ...prev, [wordId]: text }));
-        };
-        recognition.onend = () => {
-          recognitionRef.current = null;
-        };
+      const startRecorder = () => {
         try {
-          recognition.start();
+          recorder.start();
+          stopTimerRef.current = window.setTimeout(() => {
+            stopRecording();
+          }, 5000);
         } catch {
-          recognitionRef.current = null;
+          // 录音启动失败不影响识别评分，回放不可用而已。
         }
-      }
+      };
 
-      stopTimerRef.current = window.setTimeout(() => {
-        stopRecording();
-      }, 5000);
+      if (canUseNativeRecognition()) {
+        // Android：原生 SpeechRecognizer 评分。先让识别引擎占用麦克风，
+        // 稍后再启动录音回放，降低两路音频输入互相抢麦的概率。
+        void recognizeNative(accent)
+          .then((result) => {
+            const alternatives = (result.matches ?? [])
+              .map((item) => item.trim())
+              .filter(Boolean);
+            // 没有识别到任何发音时记 0 分。
+            setScores((prev) => ({
+              ...prev,
+              [wordId]: scorePronunciation(word.word, alternatives),
+            }));
+            if (alternatives.length > 0) {
+              setHeard((prev) => ({ ...prev, [wordId]: alternatives.join(" / ") }));
+            }
+          })
+          .catch((error: unknown) => {
+            const code = (error as { code?: string } | null)?.code;
+            // 识别服务不可用（无引擎 / 无网络 / 抢麦）时不误判 0 分，保留「—」。
+            toast.info(nativeRecognitionMessage(code));
+          });
+        window.setTimeout(startRecorder, 250);
+      } else {
+        const Recognition = getRecognitionConstructor();
+        if (Recognition) {
+          const recognition = new Recognition();
+          recognitionRef.current = recognition;
+          recognition.lang = accent === "UK" ? "en-GB" : "en-US";
+          recognition.interimResults = false;
+          recognition.maxAlternatives = 3;
+          recognition.onresult = (event) => {
+            const alternatives: string[] = [];
+            for (let i = event.resultIndex; i < event.results.length; i += 1) {
+              const result = event.results[i];
+              for (let j = 0; j < result.length; j += 1) {
+                alternatives.push(result[j].transcript);
+              }
+            }
+            const text = alternatives.map((item) => item.trim()).filter(Boolean).join(" / ");
+            setScores((prev) => ({
+              ...prev,
+              [wordId]: scorePronunciation(word.word, alternatives),
+            }));
+            if (text) setHeard((prev) => ({ ...prev, [wordId]: text }));
+          };
+          recognition.onerror = (event) => {
+            // 桌面端同样同步评分规则：没听到任何语音时记 0 分。
+            if (event.error === "no-speech") {
+              setScores((prev) => ({ ...prev, [wordId]: 0 }));
+            }
+          };
+          recognition.onend = () => {
+            recognitionRef.current = null;
+          };
+          try {
+            recognition.start();
+          } catch {
+            recognitionRef.current = null;
+          }
+        }
+        startRecorder();
+      }
     } catch (error) {
       setRecording(false);
       streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -209,9 +260,11 @@ export default function ReadPage() {
       const isWindows = /Windows/i.test(navigator.userAgent);
       setAudioError(
         name === "NotAllowedError"
-          ? isWindows
-            ? "麦克风权限被拒绝：请在 Windows「设置 → 隐私和安全性 → 麦克风」中允许桌面应用访问麦克风，然后重试"
-            : "麦克风权限被拒绝，请在系统设置中允许麦克风后重试"
+          ? isNativeApp()
+            ? "麦克风权限被拒绝：请在系统设置中允许本应用使用麦克风，然后重试"
+            : isWindows
+              ? "麦克风权限被拒绝：请在 Windows「设置 → 隐私和安全性 → 麦克风」中允许桌面应用访问麦克风，然后重试"
+              : "麦克风权限被拒绝，请在系统设置中允许麦克风后重试"
           : name === "NotFoundError"
             ? "没有检测到可用的麦克风，请连接麦克风后重试"
             : name === "NotReadableError"
@@ -451,7 +504,9 @@ export default function ReadPage() {
 
               <div className="read-tip">
                 {recognitionSupported
-                  ? "自动评分基于浏览器语音识别，识别结果仅保存在本次会话中。"
+                  ? isNativeApp()
+                    ? "自动评分基于设备语音识别，识别结果仅保存在本次会话中。"
+                    : "自动评分基于浏览器语音识别，识别结果仅保存在本次会话中。"
                   : "当前环境不支持自动语音识别：录音后可回放对比，标准发音可随时播放。"}
               </div>
             </>
@@ -513,7 +568,7 @@ export default function ReadPage() {
             </div>
             <div>
               <strong>小提示</strong>
-              <p>先点喇叭听一遍标准发音，再朗读单词；桌面版若无法自动评分，可回放跟读自行对比。</p>
+              <p>先点喇叭听一遍标准发音，再朗读单词；若无法自动评分，可回放跟读自行对比。</p>
             </div>
           </div>
         </aside>

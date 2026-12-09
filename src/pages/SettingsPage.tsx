@@ -486,7 +486,11 @@ export default function SettingsPage() {
       tone: "teal",
       title: "数据同步",
       description:
-        "数据按设备隔离保存。桌面版写入本机数据库；Web / Android 通过服务端同步。设备标识保存在应用本地，清除应用数据会生成新标识。",
+        update.platform === "android"
+          ? "数据按设备隔离保存在服务端。设备标识保存在应用本地，清除应用数据会生成新标识。"
+          : update.platform === "electron"
+            ? "数据按设备隔离保存。桌面版写入本机数据库；Web / Android 通过服务端同步。设备标识保存在应用本地，清除应用数据会生成新标识。"
+            : "数据按设备隔离保存在服务端。设备标识保存在浏览器本地，清除站点数据会生成新标识。",
       summary: syncState === "ok" ? "已连接" : syncState === "offline" ? "离线" : "检查中",
       control: syncControl,
     },

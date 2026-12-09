@@ -11,6 +11,7 @@ public class MainActivity extends BridgeActivity {
         // 必须在 super.onCreate 之前注册：BridgeActivity.onCreate 会立即创建 Bridge。
         registerPlugin(MobileUpdaterPlugin.class);
         registerPlugin(MobileSpeechPlugin.class);
+        registerPlugin(MobileSpeechRecognizerPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

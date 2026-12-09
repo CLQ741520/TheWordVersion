@@ -18,6 +18,7 @@ import { toast } from "sonner";
 
 import { fetchQuiz, submitQuizResult } from "@/services/studyService";
 import type { QuizQuestion } from "@/types/study";
+import { isTouchOrNative } from "@/utils/platform";
 import { canSpeak, speakWord } from "@/utils/speech";
 
 type Phase = "idle" | "playing" | "result";
@@ -489,17 +490,19 @@ export default function QuizPage() {
           <p className="quiz-dots-empty">开始测验后，这里会显示每道题的状态。</p>
         )}
       </div>
-      <div className="panel tip-panel">
-        <div className="tip-icon">
-          <Keyboard className="icon" strokeWidth={1.8} />
+      {!isTouchOrNative() && (
+        <div className="panel tip-panel">
+          <div className="tip-icon">
+            <Keyboard className="icon" strokeWidth={1.8} />
+          </div>
+          <div>
+            <strong>快捷键</strong>
+            <p>
+              <kbd>1</kbd>–<kbd>4</kbd> 选择答案，<kbd>←</kbd> <kbd>→</kbd> 切换题目。
+            </p>
+          </div>
         </div>
-        <div>
-          <strong>快捷键</strong>
-          <p>
-            <kbd>1</kbd>–<kbd>4</kbd> 选择答案，<kbd>←</kbd> <kbd>→</kbd> 切换题目。
-          </p>
-        </div>
-      </div>
+      )}
     </aside>
   );
 

@@ -23,6 +23,7 @@ import type {
   ReviewQueueMode,
   WordbookItem,
 } from "@/types/study";
+import { isTouchOrNative } from "@/utils/platform";
 import { canSpeak, speakWord, type Accent } from "@/utils/speech";
 
 interface Tally {
@@ -497,7 +498,13 @@ export default function LearnPage() {
             ))}
           </div>
           <div className="review-tip">
-            提示：按键 <kbd>空格</kbd> 翻转卡片，<kbd>1</kbd>–<kbd>3</kbd> 快速评分
+            {isTouchOrNative() ? (
+              "点按下方选项提交评分"
+            ) : (
+              <>
+                提示：按键 <kbd>空格</kbd> 翻转卡片，<kbd>1</kbd>–<kbd>3</kbd> 快速评分
+              </>
+            )}
             {lastFeedback && (
               <span>
                 {" "}

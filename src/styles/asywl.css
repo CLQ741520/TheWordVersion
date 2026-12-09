@@ -3685,8 +3685,10 @@ tr:hover .row-actions { opacity: 1; }
     border-top: 1px dashed color-mix(in srgb, var(--border) 78%, transparent);
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    gap: 4px;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 5px;
+    text-align: center;
   }
   .word-table td.status-col::before,
   .word-table td.accuracy-col::before,
@@ -3706,13 +3708,13 @@ tr:hover .row-actions { opacity: 1; }
     min-width: 0;
     max-width: none;
     margin: 0;
-    justify-content: flex-start;
+    justify-content: center;
     gap: 6px;
   }
   .word-table .mastery-cell em {
     width: auto;
     min-width: 28px;
-    text-align: left;
+    text-align: center;
   }
 
   /* 加载 / 空态行不套卡片 */
@@ -3863,5 +3865,22 @@ tr:hover .row-actions { opacity: 1; }
   .history-check input {
     width: 20px;
     height: 20px;
+  }
+}
+
+/* ---------- 生词本：跳页弹窗 ---------- */
+.wordbook-jump-dialog {
+  max-width: 400px;
+}
+.wordbook-jump-input {
+  text-align: center;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+@media (max-width: 760px) {
+  .wordbook-jump-dialog {
+    padding: 20px 18px;
+    border-radius: 16px;
   }
 }

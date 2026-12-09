@@ -6,6 +6,7 @@ import {
   speakNative,
   stopNativeSpeech,
 } from "@/services/mobileSpeech";
+import { isNativeApp } from "@/utils/saveFile";
 
 export type Accent = "US" | "UK";
 
@@ -205,7 +206,11 @@ export function speakWord(text: string, accent: Accent = "US"): boolean {
         return;
       }
       if (!speakWithSynthesis(text, accent) && !canSpeak()) {
-        toast.error("当前浏览器不支持语音播放，请使用 Chrome / Edge 浏览器或桌面版");
+        toast.error(
+          isNativeApp()
+            ? "语音播放不可用，请检查系统「文字转语音」设置后重试"
+            : "当前浏览器不支持语音播放，请使用 Chrome / Edge 浏览器或桌面版"
+        );
       }
     });
   };

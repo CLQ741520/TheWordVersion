@@ -32,6 +32,7 @@ import type { RecognitionListItem } from "@/types/recognition";
 import { extractEnglishWords, type ExtractedWord } from "@/utils/extractWords";
 import { exportWordInfoToXlsx } from "@/utils/exportXlsx";
 import { fileToBase64, isImageFile, validateUploadFile } from "@/utils/fileToBase64";
+import { isTouchOrNative } from "@/utils/platform";
 import { isNativeApp } from "@/utils/saveFile";
 
 interface PreviewFile {
@@ -605,7 +606,13 @@ export const WordOcrPage: React.FC = () => {
               </div>
               {!isRecognizing && <span className="drop-pulse" />}
             </div>
-            <h3>{isRecognizing ? "正在识别文件…" : "拖拽图片或文档到这里"}</h3>
+            <h3>
+              {isRecognizing
+                ? "正在识别文件…"
+                : isTouchOrNative()
+                  ? "点击选择图片或文档"
+                  : "拖拽图片或文档到这里"}
+            </h3>
             <p>图片单张 ≤ 3MB；文档单个 ≤ 30MB</p>
             <div className="drop-formats">
               <span className="fmt-chip">JPG</span>
@@ -648,9 +655,11 @@ export const WordOcrPage: React.FC = () => {
                   : `开始识别${files.length > 0 ? `（${files.length}）` : ""}`}
               </button>
             </div>
-            <div className="drop-hint">
-              <kbd>Ctrl</kbd> + <kbd>V</kbd> 可直接粘贴截图
-            </div>
+            {!isTouchOrNative() && (
+              <div className="drop-hint">
+                <kbd>Ctrl</kbd> + <kbd>V</kbd> 可直接粘贴截图
+              </div>
+            )}
           </div>
 
           {files.length > 0 && (

@@ -97,6 +97,8 @@ export default function WordbookPage() {
   const speakable = useMemo(() => canSpeak(), []);
 
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [jumpOpen, setJumpOpen] = useState(false);
+  const [jumpValue, setJumpValue] = useState("");
   const [editing, setEditing] = useState<WordbookItem | null>(null);
   const [form, setForm] = useState({
     word: "",
@@ -317,15 +319,19 @@ export default function WordbookPage() {
     }
   };
 
-  const jumpToPage = () => {
-    const input = window.prompt(`跳转到第几页？（1 - ${totalPages}）`, String(page));
-    if (input === null) return;
-    const target = Number.parseInt(input, 10);
+  const openJump = () => {
+    setJumpValue(String(page));
+    setJumpOpen(true);
+  };
+
+  const submitJump = () => {
+    const target = Number.parseInt(jumpValue, 10);
     if (!Number.isFinite(target) || target < 1 || target > totalPages) {
       toast.error(`页码需要在 1 到 ${totalPages} 之间`);
       return;
     }
     setPage(target);
+    setJumpOpen(false);
   };
 
   const accentOf = (item: WordbookItem): Accent => rowAccents[item.id] ?? globalAccent;
@@ -687,7 +693,13 @@ export default function WordbookPage() {
             >
               <ArrowRight className="icon" strokeWidth={1.8} />
             </button>
-            <button type="button" className="page-btn jump-btn" title="跳转到指定页" onClick={jumpToPage}>
+            <button
+              type="button"
+              className="page-btn jump-btn"
+              title="跳转到指定页"
+              disabled={totalPages <= 1 || loading}
+              onClick={openJump}
+            >
               跳页
             </button>
           </div>
@@ -805,6 +817,46 @@ export default function WordbookPage() {
               {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
               保存
             </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={jumpOpen} onOpenChange={setJumpOpen}>
+        <DialogContent className="wordbook-jump-dialog">
+          <DialogHeader>
+            <DialogTitle>跳转到指定页</DialogTitle>
+            <DialogDescription>
+              当前第 {page} 页，共 {totalPages} 页。请输入 1–{totalPages} 之间的页码。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            <label htmlFor="jump-page-input" className="text-sm font-medium">
+              页码
+            </label>
+            <Input
+              id="jump-page-input"
+              className="wordbook-jump-input"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={totalPages}
+              value={jumpValue}
+              onChange={(event) => setJumpValue(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  submitJump();
+                }
+              }}
+              placeholder={`1 - ${totalPages}`}
+              autoFocus
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setJumpOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={submitJump}>跳转</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
