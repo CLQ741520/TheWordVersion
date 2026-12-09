@@ -39,14 +39,23 @@ export function recordInstalledVersion(version: string): void {
   }
 }
 
+/** 1.3.6.1 这类当天修复版归到主版本 1.3.6，避免更新日志被整段过滤掉 */
+function baseVersion(version: string): string {
+  const parts = version.trim().split(".");
+  return parts.length >= 4 ? parts.slice(0, 3).join(".") : version.trim();
+}
+
 /**
  * 按「本机安装过的版本」过滤更新日志。
- * 当前运行版本即使尚未写入记录，也视为已安装，避免首次加载时日志短暂消失。
+ * 当前运行版本即使尚未写入记录，也视为已安装，避免首次加载时日志短暂消失；
+ * 修复版（x.y.z.n）与对应主版本共享同一份更新日志。
  */
 export function filterInstalledHistory<T extends { version: string }>(
   entries: T[],
   currentVersion: string
 ): T[] {
-  const installed = new Set([...readInstalledVersions(), currentVersion.trim()]);
-  return entries.filter((entry) => installed.has(entry.version));
+  const installed = new Set(
+    [...readInstalledVersions(), currentVersion].map(baseVersion).filter(Boolean)
+  );
+  return entries.filter((entry) => installed.has(baseVersion(entry.version)));
 }

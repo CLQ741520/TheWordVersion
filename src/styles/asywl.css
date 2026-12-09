@@ -3884,3 +3884,13 @@ tr:hover .row-actions { opacity: 1; }
     border-radius: 16px;
   }
 }
+
+/* ---------- 生词本：移动端全选入口（表头在移动端被隐藏） ---------- */
+.bulk-select-all {
+  display: none;
+}
+@media (max-width: 760px) {
+  .bulk-select-all {
+    display: inline-flex;
+  }
+}

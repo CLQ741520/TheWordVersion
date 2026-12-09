@@ -36,7 +36,7 @@ export interface AddWordbookResult {
   items: WordbookItem[];
 }
 
-export type ReviewQueueMode = "due" | "wrong";
+export type ReviewQueueMode = "due" | "wrong" | "practice";
 
 export interface ReviewQueueResponse {
   items: WordbookItem[];

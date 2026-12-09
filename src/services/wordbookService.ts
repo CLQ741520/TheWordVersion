@@ -28,6 +28,10 @@ export interface WordbookQuery {
   status?: WordbookStatus | "";
   page?: number;
   pageSize?: number;
+  /** 随机顺序取词（跟读「换一组」使用） */
+  random?: boolean;
+  /** 排除这些单词 id，避免换到同一批 */
+  exclude?: number[];
 }
 
 export async function fetchWordbook(query: WordbookQuery = {}): Promise<WordbookListResponse> {
@@ -38,6 +42,9 @@ export async function fetchWordbook(query: WordbookQuery = {}): Promise<Wordbook
         status: query.status || undefined,
         page: query.page ?? 1,
         pageSize: query.pageSize ?? 20,
+        random: query.random ? 1 : undefined,
+        exclude:
+          query.exclude && query.exclude.length > 0 ? query.exclude.join(",") : undefined,
       },
     });
     return response.data;

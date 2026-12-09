@@ -49,15 +49,6 @@ function getRecognitionConstructor(): RecognitionConstructor | null {
   return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
 }
 
-function shuffle<T>(items: T[]): T[] {
-  const copied = [...items];
-  for (let i = copied.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copied[i], copied[j]] = [copied[j], copied[i]];
-  }
-  return copied;
-}
-
 export default function ReadPage() {
   const [accent, setAccent] = useLocalStorage<Accent>("asywl:accent", "US");
   const [words, setWords] = useState<WordbookItem[]>([]);
@@ -71,11 +62,13 @@ export default function ReadPage() {
   // 录音按单词 id 隔离：每个单词只回放自己的跟读录音
   const [audioUrls, setAudioUrls] = useState<Record<number, string>>({});
   const [audioError, setAudioError] = useState("");
+  const [switching, setSwitching] = useState(false);
 
   const recognitionSupported = useMemo(
     () => Boolean(getRecognitionConstructor()) || canUseNativeRecognition(),
     []
   );
+  const warnedRecognitionRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recognitionRef = useRef<RecognitionLike | null>(null);
@@ -213,6 +206,9 @@ export default function ReadPage() {
           });
         window.setTimeout(startRecorder, 250);
       } else {
+        // 桌面 / 浏览器：先启动录音，再启动 Web Speech 识别（恢复原有顺序，
+        // 避免 MediaRecorder 与语音识别争抢麦克风导致识别无结果）。
+        startRecorder();
         const Recognition = getRecognitionConstructor();
         if (Recognition) {
           const recognition = new Recognition();
@@ -239,6 +235,19 @@ export default function ReadPage() {
             // 桌面端同样同步评分规则：没听到任何语音时记 0 分。
             if (event.error === "no-speech") {
               setScores((prev) => ({ ...prev, [wordId]: 0 }));
+              return;
+            }
+            // 桌面版依赖浏览器语音识别服务；服务不可用时保留回放对比，不误判 0 分。
+            if (event.error === "network") {
+              setScores((prev) => {
+                const next = { ...prev };
+                delete next[wordId];
+                return next;
+              });
+              if (!warnedRecognitionRef.current) {
+                warnedRecognitionRef.current = true;
+                toast.info("桌面版语音识别服务不可用，可回放跟读自行对比");
+              }
             }
           };
           recognition.onend = () => {
@@ -250,7 +259,6 @@ export default function ReadPage() {
             recognitionRef.current = null;
           }
         }
-        startRecorder();
       }
     } catch (error) {
       setRecording(false);
@@ -313,12 +321,36 @@ export default function ReadPage() {
     setIndex(0);
   }, [recording, stopRecording]);
 
-  const shuffleWords = useCallback(() => {
+  const shuffleWords = useCallback(async () => {
+    if (switching) return;
     if (recording) stopRecording();
-    audioRef.current?.pause();
-    setWords((prev) => shuffle(prev));
-    setIndex(0);
-  }, [recording, stopRecording]);
+    setSwitching(true);
+    try {
+      // 真正换一组：排除当前词表里的 id，让后端随机返回另一批单词。
+      const exclude = words.map((item) => item.id);
+      let response = await fetchWordbook({ pageSize: 100, random: true, exclude });
+      let items = response.items;
+      if (items.length === 0) {
+        // 词库不比当前组多时无法换新词，退化为随机打乱当前词表。
+        response = await fetchWordbook({ pageSize: 100, random: true });
+        items = response.items;
+        if (items.length > 0) toast.info("词库不足，已重新打乱当前单词");
+      }
+      audioRef.current?.pause();
+      for (const url of Object.values(audioUrlsRef.current)) URL.revokeObjectURL(url);
+      audioUrlsRef.current = {};
+      setAudioUrls({});
+      setScores({});
+      setHeard({});
+      setTested({});
+      setWords(items);
+      setIndex(0);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "换一组失败，请重试");
+    } finally {
+      setSwitching(false);
+    }
+  }, [recording, stopRecording, switching, words]);
 
   const groups = useMemo(() => {
     const excellent: WordbookItem[] = [];
@@ -370,9 +402,14 @@ export default function ReadPage() {
           <p>先听标准发音，再跟读单词。支持自动评分的环境会给出发音匹配度，录音可随时回放。</p>
         </div>
         <div className="page-actions">
-          <button type="button" className="btn ghost" onClick={shuffleWords} disabled={words.length < 2}>
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => void shuffleWords()}
+            disabled={switching || words.length < 2}
+          >
             <RefreshCw className="icon" strokeWidth={1.8} />
-            换一组
+            {switching ? "换组中…" : "换一组"}
           </button>
           <button type="button" className="btn primary" onClick={restart} disabled={words.length === 0}>
             <RotateCcw className="icon" strokeWidth={1.8} />

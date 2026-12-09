@@ -491,6 +491,14 @@ export default function WordbookPage() {
             </div>
             <button
               type="button"
+              className="btn ghost sm bulk-select-all"
+              onClick={() => toggleAll(!allSelected)}
+              disabled={loading || items.length === 0}
+            >
+              {allSelected ? "取消全选" : "全选当前页"}
+            </button>
+            <button
+              type="button"
               className="btn ghost sm"
               onClick={() => setExportOpen(true)}
               disabled={exporting || total === 0}

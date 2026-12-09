@@ -126,23 +126,27 @@ export default function LearnPage() {
     setSearchParams(params, { replace: true });
   };
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const result = await fetchReviewQueue(50, queueMode);
-      setQueue(result.items);
-      setTotalCount(result.totalCount);
-      setIndex(0);
-      setRevealed(false);
-      setTally(EMPTY_TALLY);
-      setStreak(0);
-      setLastFeedback(null);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "获取学习队列失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [queueMode]);
+  const load = useCallback(
+    async (practice = false) => {
+      setLoading(true);
+      try {
+        // practice：从生词本随机取一组，不受「到期时间」限制，用于「开始新一轮」。
+        const result = await fetchReviewQueue(50, practice ? "practice" : queueMode);
+        setQueue(result.items);
+        setTotalCount(result.totalCount);
+        setIndex(0);
+        setRevealed(false);
+        setTally(EMPTY_TALLY);
+        setStreak(0);
+        setLastFeedback(null);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "获取学习队列失败");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [queueMode]
+  );
 
   useEffect(() => {
     void load();
@@ -267,7 +271,11 @@ export default function LearnPage() {
             <RotateCcw className="icon" strokeWidth={1.8} />
             重新排序
           </button>
-          <button type="button" className="btn primary" onClick={() => void load()}>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => void load(tab === "learn")}
+          >
             <Play className="icon" strokeWidth={1.8} />
             开始新一轮
           </button>
@@ -336,11 +344,20 @@ export default function LearnPage() {
               </button>
               <button
                 type="button"
-                className="btn primary"
+                className="btn ghost"
                 onClick={() => navigate(goRecognize ? "/" : "/quiz")}
               >
                 {goRecognize ? "去识别单词" : "去测验"}
               </button>
+              {!goRecognize && (
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void load(tab === "learn")}
+                >
+                  {tab === "learn" ? "随机练习一组" : "重新检查错词"}
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -363,7 +380,11 @@ export default function LearnPage() {
             <h2>{copy.doneTitle}</h2>
             <p>{copy.doneDescription(queue.length, acc)}</p>
             <div className="complete-actions">
-              <button type="button" className="btn primary" onClick={() => void load()}>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void load(tab === "learn")}
+              >
                 <RotateCcw className="icon" strokeWidth={1.8} />
                 再来一轮
               </button>

@@ -2434,6 +2434,12 @@ app.get('/api/wordbook', (req, res) => {
     const pageSize = parsePositiveInt(req.query.pageSize, 20, 200);
     const q = String(req.query.q ?? '').trim();
     const status = String(req.query.status ?? '').trim();
+    const random = req.query.random === '1' || req.query.random === 'true';
+    const exclude = String(req.query.exclude ?? '')
+      .split(',')
+      .map((value) => Number.parseInt(value, 10))
+      .filter((value) => Number.isFinite(value))
+      .slice(0, 300);
 
     const where: string[] = ['owner = ?'];
     const params: any[] = [clientIdOf(res)];
@@ -2445,11 +2451,16 @@ app.get('/api/wordbook', (req, res) => {
       where.push('status = ?');
       params.push(status);
     }
+    if (exclude.length > 0) {
+      where.push(`id NOT IN (${exclude.map(() => '?').join(',')})`);
+      params.push(...exclude);
+    }
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const orderSql = random ? 'ORDER BY RANDOM()' : 'ORDER BY created_at DESC, id DESC';
 
     const totalRow = dbQueryAll(`SELECT COUNT(*) AS total FROM wordbook ${whereSql}`, params)[0];
     const items = dbQueryAll(
-      `SELECT * FROM wordbook ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+      `SELECT * FROM wordbook ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
       [...params, pageSize, (page - 1) * pageSize]
     );
 
@@ -2737,13 +2748,20 @@ app.get('/api/review/queue', (req, res) => {
   try {
     const cid = clientIdOf(res);
     const limit = parsePositiveInt(req.query.limit, 20, 100);
-    const mode = req.query.mode === 'wrong' ? 'wrong' : 'due';
+    const rawMode = String(req.query.mode ?? '');
+    const mode = rawMode === 'wrong' ? 'wrong' : rawMode === 'practice' ? 'practice' : 'due';
     const where =
       mode === 'wrong'
         ? 'wrong_count > 0'
-        : "due_at IS NULL OR due_at <= datetime('now', 'localtime')";
+        : mode === 'practice'
+          ? '1 = 1'
+          : "due_at IS NULL OR due_at <= datetime('now', 'localtime')";
     const orderBy =
-      mode === 'wrong' ? 'wrong_count DESC, updated_at DESC, id ASC' : 'due_at ASC, id ASC';
+      mode === 'wrong'
+        ? 'wrong_count DESC, updated_at DESC, id ASC'
+        : mode === 'practice'
+          ? 'RANDOM()'
+          : 'due_at ASC, id ASC';
 
     const items = dbQueryAll(
       `SELECT * FROM wordbook WHERE owner = ? AND (${where}) ORDER BY ${orderBy} LIMIT ?`,
