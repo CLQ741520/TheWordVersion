@@ -83,17 +83,23 @@ function speakWithSynthesis(text: string, accent: Accent): boolean {
 
 let warnedAboutAccent = false;
 let activeAudio: HTMLAudioElement | null = null;
+let activeAudioStop: (() => void) | null = null;
 
 function stopActiveAudio() {
-  if (!activeAudio) return;
+  const audio = activeAudio;
+  const stop = activeAudioStop;
+  activeAudio = null;
+  activeAudioStop = null;
+  // 先让挂起的 Promise 立即结算，避免它在 3 秒超时后误判失败、触发 TTS 回落。
+  if (stop) stop();
+  if (!audio) return;
   try {
-    activeAudio.pause();
-    activeAudio.removeAttribute("src");
-    activeAudio.load();
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
   } catch {
     // ignore
   }
-  activeAudio = null;
 }
 
 /**
@@ -115,9 +121,14 @@ function playPronunciationAudio(text: string, accent: Accent): Promise<boolean> 
       if (settled) return;
       settled = true;
       window.clearTimeout(timer);
-      if (activeAudio === audio) activeAudio = null;
+      if (activeAudio === audio) {
+        activeAudio = null;
+        activeAudioStop = null;
+      }
       resolve(ok);
     };
+    // 被下一次朗读抢占时立即结算，而不是等 3 秒超时后再回落系统语音。
+    activeAudioStop = () => finish(false);
     const timer = window.setTimeout(() => {
       // 弱网或音频被拦截时，迟迟没有可播放数据就回落到系统语音。
       // 同时彻底停掉这个音频，避免它稍后开始播放、与兜底语音重叠。
@@ -177,22 +188,40 @@ function speakNativeWord(text: string, accent: Accent): void {
  * （真人语速自然，type=1/2 区分英式与美式）；Android 上在线音频失败时
  * 才回落到原生 TTS，其他环境回落到 speechSynthesis。
  */
+let activeSpeakId = 0;
+
 export function speakWord(text: string, accent: Accent = "US"): boolean {
   if (!text.trim()) return false;
+  const requestId = ++activeSpeakId;
+
+  const startAudio = () => {
+    // 期间又点了新的单词：旧请求只负责停止声音，不再播放，更不能回落到 TTS。
+    if (requestId !== activeSpeakId) return;
+    void playPronunciationAudio(text, accent).then((ok) => {
+      if (requestId !== activeSpeakId) return;
+      if (ok) return;
+      if (canUseNativeSpeech()) {
+        speakNativeWord(text.trim(), accent);
+        return;
+      }
+      if (!speakWithSynthesis(text, accent) && !canSpeak()) {
+        toast.error("当前浏览器不支持语音播放，请使用 Chrome / Edge 浏览器或桌面版");
+      }
+    });
+  };
+
   if (canUseNativeSpeech()) {
-    // 停掉可能还在播放的原生朗读，避免与词典原声重叠。
-    void stopNativeSpeech();
+    // 先确认原生 TTS 已停止，再开始词典原声，避免两路声音同时响。
+    void stopNativeSpeech()
+      .catch(() => {})
+      .then(startAudio);
+  } else {
+    // 浏览器 / Electron：同样先取消可能仍在播报的 speechSynthesis。
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    startAudio();
   }
-  void playPronunciationAudio(text, accent).then((ok) => {
-    if (ok) return;
-    if (canUseNativeSpeech()) {
-      speakNativeWord(text.trim(), accent);
-      return;
-    }
-    if (!speakWithSynthesis(text, accent) && !canSpeak()) {
-      toast.error("当前浏览器不支持语音播放，请使用 Chrome / Edge 浏览器或桌面版");
-    }
-  });
   return true;
 }
 
