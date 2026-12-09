@@ -16,6 +16,7 @@ import type {
   UpdateSettings,
   UpdateState,
 } from "@/types/update";
+import { recordInstalledVersion } from "@/utils/installedVersions";
 
 const REPO_URL = "https://gitee.com/LikQ0317/the-word";
 const UPDATES_REPO_URL = "https://gitee.com/LikQ0317/asy-wl-update";
@@ -89,6 +90,8 @@ function useAppUpdate() {
         setInfo(nextInfo);
         setState(nextState);
         setSettings(nextSettings);
+        // 记录本机运行过的版本，供「更新日志只显示安装过的版本」过滤使用。
+        recordInstalledVersion(nextInfo.version);
       })
       .catch(() => {
         if (alive) setInfo({ ...BROWSER_INFO, version: "—" });

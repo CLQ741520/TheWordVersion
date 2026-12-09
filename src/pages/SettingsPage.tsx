@@ -20,6 +20,7 @@ import { useLocalStorage } from "@/hooks/useLocalStorage";
 import { API_BASE } from "@/services/config";
 import { fetchServerDate } from "@/services/studyService";
 import type { UpdateHistoryEntry } from "@/types/update";
+import { filterInstalledHistory } from "@/utils/installedVersions";
 import type { Accent } from "@/utils/speech";
 
 type DensityValue = "comfortable" | "compact";
@@ -227,7 +228,12 @@ export default function SettingsPage() {
       : updateState.status === "checking" || updateState.status === "downloading"
         ? "status-dot warn"
         : "status-dot";
-  const historyEntries: UpdateHistoryEntry[] = updateState.history.length
+  // 更新日志只展示本机安装过的版本：没安装过的版本不显示，已记录的旧版本不会被清空。
+  const currentVersion =
+    update.info.version && update.info.version !== "—"
+      ? update.info.version
+      : updateState.currentVersion || APP_VERSION;
+  const allHistoryEntries: UpdateHistoryEntry[] = updateState.history.length
     ? updateState.history
     : updateState.latestVersion && updateState.notes.length
       ? [
@@ -239,6 +245,7 @@ export default function SettingsPage() {
           },
         ]
       : [];
+  const historyEntries = filterInstalledHistory(allHistoryEntries, currentVersion);
 
   const versionLabel = `v${update.info.version || APP_VERSION}${
     update.info.versionCode ? ` (${update.info.versionCode})` : ""
