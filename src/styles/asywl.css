@@ -3979,22 +3979,27 @@ tr:hover .row-actions { opacity: 1; }
   }
 }
 
-/* ---------- 精简界面：隐藏介绍性小字与提示面板 ---------- */
+/* ---------- 精简界面：桌面隐藏介绍性小字，移动端/平板隐藏功能提示 ---------- */
 .page-head-text > p,
 .ocr-head-text > p,
 .panel-head p,
 .setting-body > p,
-.settings-detail-desc,
-.update-switch-text > span,
-.read-tip,
-.review-tip,
-.tip-panel,
-.quiz-setup-state > p:not(.setup-warning),
-.quiz-dots-empty,
-.spell-hint,
-.dropzone > p,
-.drop-hint {
+.settings-detail-desc {
   display: none;
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .update-switch-text > span,
+  .read-tip,
+  .review-tip,
+  .tip-panel,
+  .quiz-setup-state > p:not(.setup-warning),
+  .quiz-dots-empty,
+  .spell-hint,
+  .dropzone > p,
+  .drop-hint {
+    display: none;
+  }
 }
 
 /* ---------- 识别历史：元信息不拆词，放不下时整组换行 ---------- */

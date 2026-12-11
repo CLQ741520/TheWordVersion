@@ -7,43 +7,7 @@ import { assessPronunciation } from "@/services/pronunciationService";
 import { fetchWordbook } from "@/services/wordbookService";
 import type { WordbookItem } from "@/types/study";
 import { isNativeApp } from "@/utils/saveFile";
-import { scorePronunciation, speakWord, type Accent } from "@/utils/speech";
-
-interface RecognitionResultItem {
-  transcript: string;
-}
-interface RecognitionResultItemList {
-  length: number;
-  [index: number]: RecognitionResultItem;
-}
-interface RecognitionResultList {
-  length: number;
-  [index: number]: RecognitionResultItemList;
-}
-interface RecognitionEvent {
-  resultIndex: number;
-  results: RecognitionResultList;
-}
-interface RecognitionLike {
-  lang: string;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onresult: ((event: RecognitionEvent) => void) | null;
-  onerror: ((event: unknown) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-type RecognitionConstructor = new () => RecognitionLike;
-
-function getRecognitionConstructor(): RecognitionConstructor | null {
-  const scope = window as unknown as {
-    SpeechRecognition?: RecognitionConstructor;
-    webkitSpeechRecognition?: RecognitionConstructor;
-  };
-  return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null;
-}
+import { speakWord, type Accent } from "@/utils/speech";
 
 export default function ReadPage() {
   const [accent, setAccent] = useLocalStorage<Accent>("asywl:accent", "US");
@@ -61,14 +25,8 @@ export default function ReadPage() {
   const [switching, setSwitching] = useState(false);
   const [scoring, setScoring] = useState(false);
 
-  const recognitionSupported = useMemo(
-    () => isNativeApp() || Boolean(getRecognitionConstructor()),
-    []
-  );
-  const warnedRecognitionRef = useRef(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const recognitionRef = useRef<RecognitionLike | null>(null);
   const stopTimerRef = useRef<number | null>(null);
   const audioUrlsRef = useRef<Record<number, string>>({});
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -99,7 +57,6 @@ export default function ReadPage() {
     return () => {
       for (const url of Object.values(audioUrlsRef.current)) URL.revokeObjectURL(url);
       streamRef.current?.getTracks().forEach((track) => track.stop());
-      recognitionRef.current?.abort();
       if (stopTimerRef.current !== null) window.clearTimeout(stopTimerRef.current);
     };
   }, []);
@@ -111,7 +68,6 @@ export default function ReadPage() {
     }
     const recorder = mediaRecorderRef.current;
     if (recorder && recorder.state !== "inactive") recorder.stop();
-    recognitionRef.current?.stop();
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     setRecording(false);
@@ -185,10 +141,8 @@ export default function ReadPage() {
           if (previous) URL.revokeObjectURL(previous);
           audioUrlsRef.current = { ...audioUrlsRef.current, [wordId]: url };
           setAudioUrls((prev) => ({ ...prev, [wordId]: url }));
-          if (isNativeApp()) {
-            // 移动端：录音结束后上传服务端，由讯飞 ISE 做音素级发音评分。
-            void scoreRecordedBlob(blob, word.word, wordId);
-          }
+          // 录音结束后上传服务端，由讯飞 ISE 做音素级发音评分（移动端与桌面端一致）。
+          void scoreRecordedBlob(blob, word.word, wordId);
         }
       };
       const startRecorder = () => {
@@ -203,60 +157,6 @@ export default function ReadPage() {
       };
 
       startRecorder();
-      if (!isNativeApp()) {
-        // 桌面 / 浏览器：先启动录音，再启动 Web Speech 识别（恢复原有顺序，
-        // 避免 MediaRecorder 与语音识别争抢麦克风导致识别无结果）。
-        const Recognition = getRecognitionConstructor();
-        if (Recognition) {
-          const recognition = new Recognition();
-          recognitionRef.current = recognition;
-          recognition.lang = accent === "UK" ? "en-GB" : "en-US";
-          recognition.interimResults = false;
-          recognition.maxAlternatives = 3;
-          recognition.onresult = (event) => {
-            const alternatives: string[] = [];
-            for (let i = event.resultIndex; i < event.results.length; i += 1) {
-              const result = event.results[i];
-              for (let j = 0; j < result.length; j += 1) {
-                alternatives.push(result[j].transcript);
-              }
-            }
-            const text = alternatives.map((item) => item.trim()).filter(Boolean).join(" / ");
-            setScores((prev) => ({
-              ...prev,
-              [wordId]: scorePronunciation(word.word, alternatives),
-            }));
-            if (text) setHeard((prev) => ({ ...prev, [wordId]: text }));
-          };
-          recognition.onerror = (event) => {
-            // 桌面端同样同步评分规则：没听到任何语音时记 0 分。
-            if (event.error === "no-speech") {
-              setScores((prev) => ({ ...prev, [wordId]: 0 }));
-              return;
-            }
-            // 桌面版依赖浏览器语音识别服务；服务不可用时保留回放对比，不误判 0 分。
-            if (event.error === "network") {
-              setScores((prev) => {
-                const next = { ...prev };
-                delete next[wordId];
-                return next;
-              });
-              if (!warnedRecognitionRef.current) {
-                warnedRecognitionRef.current = true;
-                toast.info("桌面版语音识别服务不可用，可回放跟读自行对比");
-              }
-            }
-          };
-          recognition.onend = () => {
-            recognitionRef.current = null;
-          };
-          try {
-            recognition.start();
-          } catch {
-            recognitionRef.current = null;
-          }
-        }
-      }
     } catch (error) {
       setRecording(false);
       streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -384,9 +284,6 @@ export default function ReadPage() {
   } else if (currentScore !== undefined) {
     verdict = currentScore >= 85 ? "发音优秀" : currentScore >= 60 ? "基本准确" : "再读一次";
     hint = `与标准发音的匹配度 ${currentScore} 分。`;
-  } else if (!recognitionSupported && current && tested[current.id]) {
-    verdict = "已录音 · 请回放对比";
-    hint = "当前环境不支持自动语音识别，点击「回放跟读」与标准发音对比。";
   }
   if (audioError) hint = audioError;
 
@@ -541,11 +438,7 @@ export default function ReadPage() {
               </div>
 
               <div className="read-tip">
-                {recognitionSupported
-                  ? isNativeApp()
-                    ? "录音会发送到云端进行发音评测，结果仅保存在本次会话中。"
-                    : "自动评分基于浏览器语音识别，识别结果仅保存在本次会话中。"
-                  : "当前环境不支持自动语音识别：录音后可回放对比，标准发音可随时播放。"}
+                录音会发送到云端进行发音评测，结果仅保存在本次会话中。
               </div>
             </>
           )}

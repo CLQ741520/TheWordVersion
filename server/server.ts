@@ -3049,6 +3049,26 @@ app.post('/api/pronunciation', async (req, res) => {
   const startedAt = Date.now();
   const clientId = String(req.get('X-Client-Id') ?? '-');
   try {
+    // 桌面公开安装包不携带讯飞密钥：由本地服务转发到线上共享评测服务。
+    if (!process.env.XFYUN_APPID) {
+      const proxyUrl =
+        process.env.PRONUNCIATION_PROXY_URL ||
+        'http://8.134.124.64:3001/api/pronunciation';
+      try {
+        const response = await axios.post(proxyUrl, req.body, {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Client-Id': clientId,
+          },
+          timeout: 30_000,
+        });
+        return res.json(response.data);
+      } catch (error) {
+        console.error('[Pronunciation] proxy failed', error);
+        return res.status(502).json({ error: '语音评测服务暂时不可用，请稍后重试' });
+      }
+    }
+
     const text = String(req.body?.text ?? '').trim();
     const pcmBase64 = String(req.body?.pcmBase64 ?? '');
     if (!text || text.length > 100) {
