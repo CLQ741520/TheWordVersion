@@ -516,7 +516,6 @@ export default function SettingsPage() {
         "忆廿 · 单词学习工具，支持图片 / 文档识别、生词本、单词学习、单词跟读、单词测验与统计。",
       summary: `v${update.info.version || APP_VERSION}`,
       control: aboutUpdateBlock,
-      badge: <span className="badge soft">v{update.info.version || APP_VERSION}</span>,
       wide: true,
     },
   ];

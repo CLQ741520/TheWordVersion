@@ -117,6 +117,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     setMobileNavOpen(false);
   }, [location.pathname]);
 
+  // 路由切换后回到内容顶部，避免新页面继承上一页的滚动位置
+  useEffect(() => {
+    const content = document.getElementById("content");
+    if (content) content.scrollTop = 0;
+  }, [location.pathname]);
+
   useEffect(() => {
     if (!mobileNavOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {

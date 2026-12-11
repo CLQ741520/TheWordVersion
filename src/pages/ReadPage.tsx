@@ -3,11 +3,7 @@ import { ArrowLeft, ArrowRight, Mic, RefreshCw, RotateCcw, Volume2 } from "lucid
 import { toast } from "sonner";
 
 import { useLocalStorage } from "@/hooks/useLocalStorage";
-import {
-  canUseNativeRecognition,
-  nativeRecognitionMessage,
-  recognizeNative,
-} from "@/services/mobileSpeechRecognizer";
+import { assessPronunciation } from "@/services/pronunciationService";
 import { fetchWordbook } from "@/services/wordbookService";
 import type { WordbookItem } from "@/types/study";
 import { isNativeApp } from "@/utils/saveFile";
@@ -63,10 +59,10 @@ export default function ReadPage() {
   const [audioUrls, setAudioUrls] = useState<Record<number, string>>({});
   const [audioError, setAudioError] = useState("");
   const [switching, setSwitching] = useState(false);
-  const [recognizing, setRecognizing] = useState(false);
+  const [scoring, setScoring] = useState(false);
 
   const recognitionSupported = useMemo(
-    () => Boolean(getRecognitionConstructor()) || canUseNativeRecognition(),
+    () => isNativeApp() || Boolean(getRecognitionConstructor()),
     []
   );
   const warnedRecognitionRef = useRef(false);
@@ -121,7 +117,26 @@ export default function ReadPage() {
     setRecording(false);
   }, []);
 
-  const startRecording = useCallback(async (forceRecognize = false) => {
+  const scoreRecordedBlob = useCallback(
+    async (blob: Blob, targetWord: string, wordId: number) => {
+      setScoring(true);
+      setAudioError("");
+      try {
+        const result = await assessPronunciation(blob, targetWord);
+        setScores((prev) => ({ ...prev, [wordId]: result.score }));
+        if (result.rejected) {
+          setAudioError("未识别到英语发音，请重试");
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "云端评分失败，请重试");
+      } finally {
+        setScoring(false);
+      }
+    },
+    []
+  );
+
+  const startRecording = useCallback(async () => {
     if (recording) {
       stopRecording();
       return;
@@ -141,45 +156,8 @@ export default function ReadPage() {
     }
 
     setAudioError("");
-    // 录制/识别开始时的单词 id：即使之后切换单词，结果也只记录到这个单词
+    // 录音开始时的单词 id：即使之后切换单词，结果也只记录到这个单词
     const wordId = word.id;
-    const alreadyScored = scores[wordId] !== undefined;
-
-    // Android：识别与录音分开进行，避免 MediaRecorder 与 SpeechRecognizer 抢麦克风。
-    if (canUseNativeRecognition() && (!alreadyScored || forceRecognize)) {
-      setRecognizing(true);
-      try {
-        // 先请求并立即释放麦克风，确保原生识别拿到麦克风权限且没有其他流占用。
-        const permissionStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        permissionStream.getTracks().forEach((track) => track.stop());
-        const result = await recognizeNative(accent);
-        const alternatives = (result.matches ?? [])
-          .map((item) => item.trim())
-          .filter(Boolean);
-        // 没有识别到任何发音时记 0 分。
-        setScores((prev) => ({
-          ...prev,
-          [wordId]: scorePronunciation(word.word, alternatives),
-        }));
-        if (alternatives.length > 0) {
-          setHeard((prev) => ({ ...prev, [wordId]: alternatives.join(" / ") }));
-        }
-      } catch (error) {
-        if (error instanceof DOMException) {
-          setAudioError(
-            error.name === "NotAllowedError"
-              ? "麦克风权限被拒绝：请在系统设置中允许本应用使用麦克风，然后重试"
-              : "无法访问麦克风，请检查系统权限后重试"
-          );
-        } else {
-          const code = (error as { code?: string } | null)?.code;
-          toast.info(nativeRecognitionMessage(code));
-        }
-      } finally {
-        setRecognizing(false);
-      }
-      return;
-    }
 
     setRecording(true);
     try {
@@ -207,6 +185,10 @@ export default function ReadPage() {
           if (previous) URL.revokeObjectURL(previous);
           audioUrlsRef.current = { ...audioUrlsRef.current, [wordId]: url };
           setAudioUrls((prev) => ({ ...prev, [wordId]: url }));
+          if (isNativeApp()) {
+            // 移动端：录音结束后上传服务端，由讯飞 ISE 做音素级发音评分。
+            void scoreRecordedBlob(blob, word.word, wordId);
+          }
         }
       };
       const startRecorder = () => {
@@ -220,13 +202,10 @@ export default function ReadPage() {
         }
       };
 
-      if (canUseNativeRecognition()) {
-        // 已有评分：本次只录音回放，不再启动识别。
-        startRecorder();
-      } else {
+      startRecorder();
+      if (!isNativeApp()) {
         // 桌面 / 浏览器：先启动录音，再启动 Web Speech 识别（恢复原有顺序，
         // 避免 MediaRecorder 与语音识别争抢麦克风导致识别无结果）。
-        startRecorder();
         const Recognition = getRecognitionConstructor();
         if (Recognition) {
           const recognition = new Recognition();
@@ -298,7 +277,7 @@ export default function ReadPage() {
               : "无法访问麦克风，录音回放不可用"
       );
     }
-  }, [accent, index, recording, scores, stopRecording, words]);
+  }, [accent, index, recording, scoreRecordedBlob, stopRecording, words]);
 
   const goToIndex = useCallback(
     (next: number) => {
@@ -396,9 +375,9 @@ export default function ReadPage() {
 
   let verdict = "等待跟读";
   let hint = "点击下方按钮，朗读上面的单词。";
-  if (recognizing) {
-    verdict = "正在识别发音…";
-    hint = "请保持朗读，识别完成后自动评分。";
+  if (scoring) {
+    verdict = "正在评分…";
+    hint = "录音已上传，正在评测发音。";
   } else if (recording) {
     verdict = "正在录音…";
     hint = "请朗读单词，5 秒后自动结束。";
@@ -526,28 +505,11 @@ export default function ReadPage() {
                   type="button"
                   className="btn primary lg"
                   onClick={() => void startRecording()}
-                  disabled={recognizing}
+                  disabled={scoring}
                 >
                   <Mic className="icon" strokeWidth={1.8} />
-                  {recognizing
-                    ? "识别中…"
-                    : recording
-                      ? "停止录音"
-                      : canUseNativeRecognition() && currentScore !== undefined
-                        ? "录音回放"
-                        : "开始跟读"}
+                  {scoring ? "评分中…" : recording ? "停止录音" : "开始跟读"}
                 </button>
-                {canUseNativeRecognition() && currentScore !== undefined && (
-                  <button
-                    type="button"
-                    className="btn ghost"
-                    onClick={() => void startRecording(true)}
-                    disabled={recognizing || recording}
-                  >
-                    <RefreshCw className="icon" strokeWidth={1.8} />
-                    重新评分
-                  </button>
-                )}
                 <button
                   type="button"
                   className="btn ghost"
@@ -581,7 +543,7 @@ export default function ReadPage() {
               <div className="read-tip">
                 {recognitionSupported
                   ? isNativeApp()
-                    ? "先识别评分，再点「录音回放」录一遍；识别结果仅保存在本次会话中。"
+                    ? "录音会发送到云端进行发音评测，结果仅保存在本次会话中。"
                     : "自动评分基于浏览器语音识别，识别结果仅保存在本次会话中。"
                   : "当前环境不支持自动语音识别：录音后可回放对比，标准发音可随时播放。"}
               </div>
@@ -615,10 +577,11 @@ export default function ReadPage() {
                     </div>
                     {group.items.map((word) => {
                       const score = scores[word.id];
+                      const wide = word.word.replace(/\s+/g, "").length > 9;
                       return (
                         <button
                           type="button"
-                          className="read-item"
+                          className={`read-item${group.key === "untested" && wide ? " wide" : ""}`}
                           key={word.id}
                           onClick={() => goToIndex(words.indexOf(word))}
                         >

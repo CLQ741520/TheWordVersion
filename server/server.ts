@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import axios from 'axios';
+import WebSocket from 'ws';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import initSqlJs from 'sql.js';
@@ -53,6 +55,7 @@ app.use((req, res, next) => {
 // 按路由限制请求体：OCR 单张图片 base64 约 4–6MB，文档最大 30MB（base64 约 40MB），
 // 其余业务接口 1MB 足够。避免小请求也按 50MB 申请内存，降低低内存服务器的 OOM 风险。
 app.use('/api/ocr', express.json({ limit: '6mb' }));
+app.use('/api/pronunciation', express.json({ limit: '3mb' }));
 app.use('/api/extract-text', express.json({ limit: '45mb' }));
 app.use(express.json({ limit: '1mb' }));
 
@@ -2918,6 +2921,156 @@ app.get('/api/quiz', (req, res) => {
   } catch (error) {
     console.error('Error generating quiz:', error);
     res.status(500).json({ error: '生成测验失败' });
+  }
+});
+
+// ── 跟读发音评测（讯飞语音评测 ISE） ──
+
+function xfyunIseUrl(): string {
+  const host = 'ise-api.xfyun.cn';
+  const pathName = '/v2/open-ise';
+  const apiKey = process.env.XFYUN_API_KEY;
+  const apiSecret = process.env.XFYUN_API_SECRET;
+  if (!process.env.XFYUN_APPID || !apiKey || !apiSecret) {
+    throw new Error('服务端未配置讯飞语音评测密钥');
+  }
+  const date = new Date().toUTCString();
+  const signatureOrigin = `host: ${host}\ndate: ${date}\nGET ${pathName} HTTP/1.1`;
+  const signature = crypto.createHmac('sha256', apiSecret).update(signatureOrigin).digest('base64');
+  const authorization = Buffer.from(
+    `api_key="${apiKey}", algorithm="hmac-sha256", headers="host date request-line", signature="${signature}"`
+  ).toString('base64');
+  return `wss://${host}${pathName}?authorization=${encodeURIComponent(authorization)}&date=${encodeURIComponent(date)}&host=${host}`;
+}
+
+interface PronunciationResult {
+  score: number;
+  accuracy: number;
+  rejected: boolean;
+}
+
+function evaluatePronunciation(text: string, pcm: Buffer): Promise<PronunciationResult> {
+  const appId = process.env.XFYUN_APPID;
+  const url = xfyunIseUrl();
+  const category = text.includes(' ') ? 'read_sentence' : 'read_word';
+
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    let settled = false;
+    let finalXml = '';
+    const timer = setTimeout(() => finish(new Error('语音评测超时，请重试')), 15000);
+
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      if (error) {
+        reject(error);
+        return;
+      }
+      const total = Number(/<read_word[^>]*total_score="([\d.]+)"/.exec(finalXml)?.[1] ?? 0);
+      const accuracy = Number(/<read_word[^>]*accuracy_score="([\d.]+)"/.exec(finalXml)?.[1] ?? 0);
+      resolve({
+        score: Math.max(0, Math.min(100, Math.round(total * 20))),
+        accuracy: Math.max(0, Math.min(100, Math.round(accuracy * 20))),
+        rejected: /is_rejected="true"/.test(finalXml) || total <= 0,
+      });
+    };
+
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({
+          common: { app_id: appId },
+          business: {
+            sub: 'ise',
+            ent: 'en_vip',
+            category,
+            cmd: 'ssb',
+            auf: 'audio/L16;rate=16000',
+            aue: 'raw',
+            text: `﻿[word]\n${text}`,
+            tte: 'utf-8',
+            ttp_skip: true,
+            rst: 'json',
+            rstcd: 'utf8',
+            group: 'pupil',
+            grade: 'junior',
+            extra_ability: 'multi_dimension',
+          },
+          data: { status: 0, data: '' },
+        })
+      );
+
+      const chunkSize = 3200;
+      const chunks: Buffer[] = [];
+      for (let i = 0; i < pcm.length; i += chunkSize) {
+        chunks.push(pcm.subarray(i, i + chunkSize));
+      }
+      chunks.forEach((chunk, index) => {
+        const first = index === 0;
+        const last = index === chunks.length - 1;
+        ws.send(
+          JSON.stringify({
+            business: { cmd: 'auw', aus: first ? 1 : last ? 4 : 2 },
+            data: { status: last ? 2 : 1, data: chunk.toString('base64') },
+          })
+        );
+      });
+    });
+
+    ws.on('message', (raw) => {
+      try {
+        const parsed = JSON.parse(raw.toString());
+        if (parsed.code !== 0) {
+          finish(new Error(parsed.message || `语音评测失败（${parsed.code}）`));
+          return;
+        }
+        if (parsed.data?.data) {
+          finalXml = Buffer.from(parsed.data.data, 'base64').toString('utf8');
+        }
+        if (parsed.data?.status === 2) finish();
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error('语音评测结果解析失败'));
+      }
+    });
+
+    ws.on('error', (error) =>
+      finish(error instanceof Error ? error : new Error('语音评测连接失败'))
+    );
+  });
+}
+
+app.post('/api/pronunciation', async (req, res) => {
+  const startedAt = Date.now();
+  const clientId = String(req.get('X-Client-Id') ?? '-');
+  try {
+    const text = String(req.body?.text ?? '').trim();
+    const pcmBase64 = String(req.body?.pcmBase64 ?? '');
+    if (!text || text.length > 100) {
+      return res.status(400).json({ error: '评测文本为空或过长' });
+    }
+    if (!pcmBase64) {
+      return res.status(400).json({ error: '缺少录音数据' });
+    }
+    const pcm = Buffer.from(pcmBase64, 'base64');
+    if (pcm.length < 1600 || pcm.length > 16000 * 2 * 20) {
+      return res.status(400).json({ error: '录音时长无效（需要 1–20 秒）' });
+    }
+    const result = await evaluatePronunciation(text, pcm);
+    console.log(
+      `[Pronunciation] ok client=${clientId} word=${text} score=${result.score} elapsed=${Date.now() - startedAt}ms`
+    );
+    res.json(result);
+  } catch (error) {
+    console.error(`[Pronunciation] failed client=${clientId}`, error);
+    res.status(502).json({
+      error: error instanceof Error ? error.message : '语音评测失败',
+    });
   }
 });
 
