@@ -742,7 +742,7 @@ export default function WordbookPage() {
             <DialogTitle>{editing ? "编辑单词" : "新增单词"}</DialogTitle>
             <DialogDescription>
               {editing
-                ? "修改单词、音标或释义后保存；学习状态由学习情况自动维护，也可重置复习进度。"
+                ? "修改单词后，音标和中译会自动重新查询；也可以手动填写覆盖。学习状态由学习情况自动维护，也可重置复习进度。"
                 : "手动添加单词，音标和释义留空时会自动联网查询；新单词默认处于学习中。"}
             </DialogDescription>
           </DialogHeader>

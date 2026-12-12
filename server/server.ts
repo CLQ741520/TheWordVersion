@@ -11,6 +11,7 @@ import fs from 'fs';
 import XLSX from 'xlsx-js-style';
 import mammoth from 'mammoth';
 import { PDFParse } from 'pdf-parse';
+import { fsrs, createEmptyCard, Rating, State, type Card } from 'ts-fsrs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -409,6 +410,7 @@ async function initDatabase() {
   migrateOwnerSchema(existedOnDisk);
   ensureIndexes();
   ensurePhoneticColumns();
+  ensureFsrsColumns();
   migratePhoneticNotation();
 
   saveDatabase();
@@ -581,6 +583,29 @@ function migrateOwnerSchema(existedOnDisk: boolean) {
 }
 
 /** 旧库补英美音标列（幂等；新建的表已自带这两列） */
+/** 旧库升级：补充 FSRS 调度所需字段（稳定性、难度、状态、遗忘次数） */
+function ensureFsrsColumns() {
+  const cols = new Set(dbQueryAll('PRAGMA table_info(wordbook)').map((row: any) => row.name));
+  const add = (name: string, ddl: string) => {
+    if (!cols.has(name)) db.run(`ALTER TABLE wordbook ADD COLUMN ${ddl}`);
+  };
+  add('stability', 'stability REAL DEFAULT 0');
+  add('difficulty', 'difficulty REAL DEFAULT 0');
+  add('fsrs_state', 'fsrs_state INTEGER DEFAULT 0');
+  add('lapses', 'lapses INTEGER DEFAULT 0');
+
+  // 旧数据迁移：已有复习记录的词用原间隔近似初始化 FSRS 状态，
+  // 避免升级后所有单词都按新卡从头开始。
+  db.run(`
+    UPDATE wordbook SET
+      stability = CASE WHEN interval_days > 0 THEN interval_days ELSE 1 END,
+      difficulty = 5,
+      fsrs_state = 2,
+      lapses = wrong_count
+    WHERE stability = 0 AND repetitions > 0
+  `);
+}
+
 function ensurePhoneticColumns() {
   const statements: { sql: string; params: any[] }[] = [];
   for (const table of ['word_info', 'wordbook']) {
@@ -641,41 +666,69 @@ type ReviewQuality = 0 | 1 | 2; // 0=忘记 1=模糊 2=认识
 
 interface ReviewState {
   repetitions: number;
-  ease: number;
   interval_days: number;
   due_at: string;
   status: 'learning' | 'mastered';
+  stability: number;
+  difficulty: number;
+  fsrs_state: number;
+  lapses: number;
 }
 
-/** 三档简易 SM-2 间隔重复调度 */
+// FSRS 调度器：开启间隔模糊（fuzz）避免同一批单词总在同一天到期；
+// 关闭短时学习步骤，复习结果直接按天安排下次时间。
+const fsrsScheduler = fsrs({ enable_fuzz: true, enable_short_term: false });
+
+function parseLocalDateTime(value: string | null | undefined): Date | undefined {
+  if (!value) return undefined;
+  const parsed = new Date(String(value).replace(' ', 'T'));
+  return Number.isNaN(parsed.getTime()) ? undefined : parsed;
+}
+
+/** 从数据库行还原 FSRS 记忆卡片；没有历史记录时视为新卡 */
+function buildReviewCard(row: any): Card {
+  const now = new Date();
+  const stability = Number(row.stability) || 0;
+  if (stability <= 0) return createEmptyCard(now);
+
+  const lastReview = parseLocalDateTime(row.last_review_at);
+  const elapsedDays = lastReview
+    ? Math.max(0, Math.floor((now.getTime() - lastReview.getTime()) / 86_400_000))
+    : 0;
+
+  return {
+    due: parseLocalDateTime(row.due_at) ?? now,
+    stability,
+    difficulty: Number(row.difficulty) || 0,
+    elapsed_days: elapsedDays,
+    scheduled_days: Number(row.interval_days) || 0,
+    learning_steps: 0,
+    reps: Number(row.repetitions) || 0,
+    lapses: Number(row.lapses) || 0,
+    state: (Number(row.fsrs_state) || State.New) as State,
+    last_review: lastReview,
+  };
+}
+
+/** FSRS 间隔重复调度：三档评价映射为 Again / Hard / Good */
 function scheduleNextReview(row: any, quality: ReviewQuality): ReviewState {
-  let repetitions = Number(row.repetitions) || 0;
-  let ease = Number(row.ease) || 2.5;
-  let intervalDays = Number(row.interval_days) || 0;
-
-  if (quality === 2) {
-    repetitions += 1;
-    if (repetitions === 1) intervalDays = 1;
-    else if (repetitions === 2) intervalDays = 3;
-    else intervalDays = Math.max(1, Math.round((intervalDays || 1) * ease));
-    ease = Math.min(3.0, ease + 0.1);
-  } else if (quality === 1) {
-    intervalDays = Math.max(1, Math.round((intervalDays || 1) * 0.6));
-  } else {
-    repetitions = 0;
-    intervalDays = 1;
-    ease = Math.max(1.3, ease - 0.2);
-  }
-
-  const due = new Date();
+  const now = new Date();
+  const card = buildReviewCard(row);
+  const rating = quality === 2 ? Rating.Good : quality === 1 ? Rating.Hard : Rating.Again;
+  const nextCard = fsrsScheduler.repeat(card, now)[rating].card;
+  const intervalDays = Math.max(1, Math.round(nextCard.scheduled_days || 0));
+  const due = new Date(now);
   due.setDate(due.getDate() + intervalDays);
 
   return {
-    repetitions,
-    ease,
+    repetitions: nextCard.reps,
     interval_days: intervalDays,
     due_at: formatLocalDateTime(due),
-    status: repetitions >= 3 ? 'mastered' : 'learning',
+    status: intervalDays >= 21 ? 'mastered' : 'learning',
+    stability: nextCard.stability,
+    difficulty: nextCard.difficulty,
+    fsrs_state: nextCard.state,
+    lapses: nextCard.lapses,
   };
 }
 
@@ -2625,7 +2678,7 @@ app.post('/api/wordbook', async (req, res) => {
   }
 });
 
-app.patch('/api/wordbook/:id', (req, res) => {
+app.patch('/api/wordbook/:id', async (req, res) => {
   try {
     const id = Number.parseInt(req.params.id, 10);
     if (!Number.isFinite(id)) return res.status(400).json({ error: '无效的 ID' });
@@ -2637,16 +2690,22 @@ app.patch('/api/wordbook/:id', (req, res) => {
     const sets: string[] = [];
     const params: any[] = [];
 
+    const originalWord = String(row.word ?? '');
+    const originalPhonetic = String(row.phonetic ?? '');
+    const originalTranslation = String(row.translation ?? '');
+    let nextWord = originalWord;
+    let wordChanged = false;
+
     if (typeof req.body?.word === 'string') {
       // 生词本保留大小写原形；单词为空、过长或单复数拼接的假词组不允许保存
-      const nextWord = req.body.word.trim();
+      nextWord = req.body.word.trim();
       if (!nextWord || nextWord.length > 100) {
         return res.status(400).json({ error: '单词不能为空且不超过 100 个字符' });
       }
       if (isNoisePhrase(nextWord)) {
         return res.status(400).json({ error: '该内容不是有效单词或词组' });
       }
-      if (nextWord !== String(row.word)) {
+      if (nextWord !== originalWord) {
         const conflict = dbQueryAll(
           'SELECT id FROM wordbook WHERE owner = ? AND word = ? AND id != ?',
           [cid, nextWord, id]
@@ -2654,35 +2713,57 @@ app.patch('/api/wordbook/:id', (req, res) => {
         if (conflict) {
           return res.status(409).json({ error: '生词本中已存在该单词' });
         }
+        wordChanged = true;
         sets.push('word = ?');
         params.push(nextWord);
       }
     }
 
+    // 单词被修改后，自动重新查询音标和中译；客户端原样回传的旧值不采用
+    let autoInfo: Awaited<ReturnType<typeof resolveWordInfo>> | null = null;
+    if (wordChanged) {
+      autoInfo = await resolveWordInfo(nextWord);
+    }
+
     if (typeof req.body?.phonetic === 'string') {
       const rawPhonetic = req.body.phonetic.trim();
-      const nextWord =
-        typeof req.body?.word === 'string' ? req.body.word.trim() : String(row.word ?? '');
-      const final = applyTextbookOverride(
-        nextWord,
-        normalizePhonetic(rawPhonetic) || rawPhonetic,
-        '',
-        ''
-      );
-      // 手动改过音标后，旧的英/美音标不再对应当前文本，清空以免切换显示错位
-      if (final.phonetic !== String(row.phonetic ?? '')) {
-        sets.push("phonetic_uk = ''", "phonetic_us = ''");
+      if (wordChanged && rawPhonetic === originalPhonetic) {
+        sets.push('phonetic = ?', 'phonetic_uk = ?', 'phonetic_us = ?');
+        params.push(autoInfo!.phonetic, autoInfo!.phoneticUK, autoInfo!.phoneticUS);
+      } else {
+        const final = applyTextbookOverride(
+          nextWord,
+          normalizePhonetic(rawPhonetic) || rawPhonetic,
+          '',
+          ''
+        );
+        // 手动改过音标后，旧的英/美音标不再对应当前文本，清空以免切换显示错位
+        if (final.phonetic !== originalPhonetic) {
+          sets.push("phonetic_uk = ''", "phonetic_us = ''");
+        }
+        sets.push('phonetic = ?');
+        params.push(final.phonetic);
       }
-      sets.push('phonetic = ?');
-      params.push(final.phonetic);
+    } else if (wordChanged && autoInfo) {
+      sets.push('phonetic = ?', 'phonetic_uk = ?', 'phonetic_us = ?');
+      params.push(autoInfo.phonetic, autoInfo.phoneticUK, autoInfo.phoneticUS);
     }
+
     if (typeof req.body?.translation === 'string') {
+      const rawTranslation = req.body.translation.trim();
       sets.push('translation = ?');
-      params.push(req.body.translation.trim());
+      params.push(wordChanged && rawTranslation === originalTranslation
+        ? autoInfo!.translation
+        : rawTranslation);
+    } else if (wordChanged && autoInfo) {
+      sets.push('translation = ?');
+      params.push(autoInfo.translation);
     }
+
     const resetProgress = req.body?.resetProgress === true;
     if (resetProgress) {
-      sets.push('repetitions = 0', 'ease = 2.5', 'interval_days = 0');
+      sets.push('repetitions = 0', 'interval_days = 0');
+      sets.push('stability = 0', 'difficulty = 0', 'fsrs_state = 0', 'lapses = 0');
       sets.push("due_at = datetime('now', 'localtime')");
       sets.push('last_review_at = NULL');
       sets.push("status = 'learning'");
@@ -2802,7 +2883,8 @@ app.post('/api/review/:id', (req, res) => {
     dbRunBatch([
       {
         sql: `UPDATE wordbook SET
-                repetitions = ?, ease = ?, interval_days = ?, due_at = ?, status = ?,
+                repetitions = ?, interval_days = ?, due_at = ?, status = ?,
+                stability = ?, difficulty = ?, fsrs_state = ?, lapses = ?,
                 last_review_at = datetime('now', 'localtime'),
                 review_count = review_count + 1,
                 correct_count = correct_count + ?,
@@ -2811,10 +2893,13 @@ app.post('/api/review/:id', (req, res) => {
               WHERE id = ? AND owner = ?`,
         params: [
           next.repetitions,
-          next.ease,
           next.interval_days,
           next.due_at,
           next.status,
+          next.stability,
+          next.difficulty,
+          next.fsrs_state,
+          next.lapses,
           isCorrect,
           isCorrect ? 0 : 1,
           id,
