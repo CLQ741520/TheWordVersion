@@ -105,7 +105,11 @@ if (fs.existsSync(manifestPath)) {
     // 旧清单损坏时忽略，重新生成。
   }
 }
-history = history.filter((item) => item.versionCode !== versionCode);
+history = history.filter(
+  (item) =>
+    item.versionCode !== versionCode &&
+    /^\d+\.\d+\.\d+$/.test(String(item.versionName ?? ""))
+);
 history.unshift({
   versionCode,
   versionName: version,

@@ -83,8 +83,10 @@ function main() {
   const size = fs.statSync(setupFile).size;
   const sha256 = sha256File(setupFile);
 
+  // 更新日志只保留主版本（三段）；当天修复版（x.y.z.n）不进入历史日志。
   const versions = Object.keys(notesMap)
     .filter((v) => notesMap[v] && Array.isArray(notesMap[v].notes))
+    .filter((v) => /^\d+\.\d+\.\d+$/.test(v))
     .sort((a, b) => core.compareVersions(b, a));
 
   const history = versions.map((v) => ({
